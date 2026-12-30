@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+//! Made by `tools/parts_table.py`. The largest ones come first, so that the last one to arrive is a small one.
+
+use super::Part;
+
+const WHEEL: &str = "https://pypi.nvidia.com/nvidia-vfx/nvidia_vfx-0.2.1.0-cp312-abi3-win_amd64.whl";
+const REMIX: &str = "https://github.com/NVIDIAGameWorks/rtx-remix/releases/download/remix-1.6.1/rtx-remix-for-x64-games-release-remix-1.6.1.zip";
+
+pub const PARTS: [Part; 17] = [
+    Part {
+        name: "nvngx_dlssnr.dll",
+        archive: REMIX,
+        at: 313080778,
+        packed: 188402948,
+        bytes: 266424944,
+        sha256: "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f",
+    },
+    Part {
+        name: "nvVFXVideoFrameGeneration.dll",
+        archive: WHEEL,
+        at: 249444560,
+        packed: 186232500,
+        bytes: 208202352,
+        sha256: "1101955d455314ee7ed268d65c7351d40277b7232afde28518d2d91c256a3a56",
+    },
+    Part {
+        name: "nppif64_12.dll",
+        archive: WHEEL,
+        at: 22891374,
+        packed: 91971197,
+        bytes: 126658160,
+        sha256: "5fb182ea6f3c298e68458102887cf07ca3dd317cf0736edd5aa37f2aa9fbfdfc",
+    },
+    Part {
+        name: "nvngx_vsr.dll",
+        archive: WHEEL,
+        at: 200451863,
+        packed: 48925670,
+        bytes: 59122288,
+        sha256: "882a373e6f655f7e4dbcfd38773cf6e1c0f78345ed5bf87e9fd641c8d99433ab",
+    },
+    Part {
+        name: "nppig64_12.dll",
+        archive: WHEEL,
+        at: 114862626,
+        packed: 39026620,
+        bytes: 53790320,
+        sha256: "cdf9fb9ee7701d70e6959c457cbd7d32e34cd40c63741d4215c4d95fb19b8a23",
+    },
+    Part {
+        name: "nppist64_12.dll",
+        archive: WHEEL,
+        at: 162425004,
+        packed: 32952123,
+        bytes: 48560240,
+        sha256: "d41da649ee47a74107123e777da21451c1965d344518bb44936c5f89702ed7c7",
+    },
+    Part {
+        name: "nppial64_12.dll",
+        archive: WHEEL,
+        at: 389812,
+        packed: 11947710,
+        bytes: 20513904,
+        sha256: "58e0d94effc335fe23e69d126a44eab4f02ac6f08ff769d211e14780b22eebb0",
+    },
+    Part {
+        name: "nppim64_12.dll",
+        archive: WHEEL,
+        at: 153889301,
+        packed: 8535647,
+        bytes: 11838576,
+        sha256: "83df2a132cb108a01cdc4b7bd1590278282374ec03f48115f718306056ba4fa8",
+    },
+    Part {
+        name: "nppidei64_12.dll",
+        archive: WHEEL,
+        at: 16978045,
+        packed: 5913274,
+        bytes: 12253296,
+        sha256: "4de879b6ee15b4560ef8a1a5b41e8fcf58d5f7ed1e3e5c511d4548a35ecc2691",
+    },
+    Part {
+        name: "nppicc64_12.dll",
+        archive: WHEEL,
+        at: 12337578,
+        packed: 4640410,
+        bytes: 7891568,
+        sha256: "b6715563f6897cc500b6c4a8ba1164cbea96498d10246bfcfbd4b85d11512a1a",
+    },
+    Part {
+        name: "nppitc64_12.dll",
+        archive: WHEEL,
+        at: 195377183,
+        packed: 2561052,
+        bytes: 5294704,
+        sha256: "2436188e8d27707929f99ce67c5f8bb93e738917d3de811c53fdcc587f0081fc",
+    },
+    Part {
+        name: "NVCVImage.dll",
+        archive: WHEEL,
+        at: 197938289,
+        packed: 466628,
+        bytes: 3118192,
+        sha256: "b3ec1993e8393970ed19f7e34a9851560dea46659376ee9296a57a7e820337d8",
+    },
+    Part {
+        name: "cudart64_12.dll",
+        archive: WHEEL,
+        at: 88177,
+        packed: 182129,
+        bytes: 584304,
+        sha256: "3e9946360ba7b0e7bd730d77e4ca95a5977124a9ddc7cbdf1c57b66a871e91ce",
+    },
+    Part {
+        name: "nppc64_12.dll",
+        archive: WHEEL,
+        at: 270360,
+        packed: 119396,
+        bytes: 305264,
+        sha256: "018100075ada396a63525b0b5a0222b1e8a39f67dda013e2bc7f2a37416265a5",
+    },
+    Part {
+        name: "NVVideoEffects.dll",
+        archive: WHEEL,
+        at: 435699723,
+        packed: 52546,
+        bytes: 105072,
+        sha256: "c0c6df9719de374df252fa43532f08c7e0d5e29bee30672ee552de0566c1331f",
+    },
+    Part {
+        name: "nvngxruntime.dll",
+        archive: WHEEL,
+        at: 249377590,
+        packed: 44170,
+        bytes: 83568,
+        sha256: "9afea42596924cf2a50b30d186e88441299e977b8a8d4929453bd3bdcdd92119",
+    },
+    Part {
+        name: "nvVFXVideoSuperRes.dll",
+        archive: WHEEL,
+        at: 435677123,
+        packed: 22541,
+        bytes: 42096,
+        sha256: "9c9ff3f7811d74921d31b78654f5cd285ce4aa9bcb41c8fa23fb7fed446f12f1",
+    },
+];

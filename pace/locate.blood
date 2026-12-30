@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+/// What to show for a media time between two source frames.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Pick {
+    pub kind: u32
+    /// Position between the two frames, 0 to 1. Exactly 0 or 1 when a source frame is shown.
+    pub step: f32
+}
+
+pub const PICK_FIRST: u32 = 0
+pub const PICK_BLEND: u32 = 1
+pub const PICK_SECOND: u32 = 2
+pub const PICK_PAST: u32 = 3
+pub const PICK_BEFORE: u32 = 4
+
+/// Above this the two snap zones would overlap.
+pub const SNAP_MAX: u32 = 500
+
+pub fn locate(media_ns: i64, first_pts_ns: i64, second_pts_ns: i64, snap_permille: u32) -> Pick fails { Refused } {
+    if !within(media_ns, FAR) || !within(first_pts_ns, FAR) || !within(second_pts_ns, FAR) { fail .Argument }
+    if second_pts_ns <= first_pts_ns || snap_permille > SNAP_MAX { fail .Argument }
+    let span = second_pts_ns - first_pts_ns
+    let at = media_ns - first_pts_ns
+    let snap = snap_permille.to_i64()
+    let margin = span / 1_000 * snap + span % 1_000 * snap / 1_000
+    if at < 0 { return Pick { kind: PICK_BEFORE, step: 0.0 } }
+    if at > span { return Pick { kind: PICK_PAST, step: 1.0 } }
+    if at <= margin { return Pick { kind: PICK_FIRST, step: 0.0 } }
+    if at >= span - margin { return Pick { kind: PICK_SECOND, step: 1.0 } }
+    Pick { kind: PICK_BLEND, step: (at.to_f64() / span.to_f64()).to_f32() }
+}

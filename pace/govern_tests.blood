@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+priv const SEC: i64 = 1_000_000_000
+priv const LOW: u32 = 149
+priv const FINE: u32 = 500
+priv const HIGH: u32 = 701
+
+/// A governor in use: each call happens `after_ns` after the last one.
+@derive(Copy)
+priv struct Shift {
+    governor: Governor
+    now_ns: i64
+    requested: u32
+}
+
+priv fn shift_for(requested: u32) -> Shift {
+    let zeroed = Governor { full_since_ns: 0, stepped_ns: 0, patience_ns: 0, requested: 0, rung: 0, queue: 0, low_calls: 0, on_trial: 0 }
+    Shift { governor: zeroed, now_ns: 77 * SEC, requested }
+}
+
+/// The level and hold factor after a call.
+priv fn feed(mut s: Shift, after_ns: i64, fill: u32) -> (u32, u32) fails { Refused } {
+    s.now_ns += after_ns
+    let next = govern(s.governor, s.now_ns, fill, s.requested)?
+    s.governor = next.governor
+    (next.level, next.hold_factor)
+}
+
+priv fn drop_rungs(mut s: Shift, rungs: u32) -> (u32, u32) fails { Refused } {
+    let work = (0u32, 0u32)
+    for _ in 0..rungs * 3 {
+        work = feed(mut s, 0, LOW)?
+    }
+    work
+}
+
+test "an empty queue takes one rung every three calls, down to level 0" {
+    let expected: [[(u32, u32); 5]; 4] = [
+        [(0, 1), (0, 1), (0, 1), (0, 1), (0, 1)],
+        [(1, 1), (1, 2), (0, 1), (0, 1), (0, 1)],
+        [(2, 1), (1, 1), (1, 2), (0, 1), (0, 1)],
+        [(3, 1), (2, 1), (1, 1), (1, 2), (0, 1)],
+    ]
+    for requested in 0u32..4 {
+        let s = shift_for(requested)
+        for rung in 0u32..5 {
+            assert feed(mut s, 0, LOW)? == expected[requested][rung]
+            assert feed(mut s, 0, LOW)? == expected[requested][rung]
+            let next = if rung == 4 { 4 } else { rung + 1 }
+            assert feed(mut s, 0, LOW)? == expected[requested][next]
+        }
+    }
+}
+
+test "one better reading starts the count of low calls over" {
+    let s = shift_for(3)
+    for _ in 0u32..50 {
+        assert feed(mut s, SEC, LOW)? == (3, 1)
+        assert feed(mut s, SEC, LOW)? == (3, 1)
+        assert feed(mut s, SEC, 150)? == (3, 1)
+    }
+}
+
+test "a queue that stays full earns one rung after the patience and not a nanosecond before" {
+    let s = shift_for(3)
+    assert drop_rungs(mut s, 1)? == (2, 1)
+    assert feed(mut s, SEC, HIGH)? == (2, 1)
+    assert feed(mut s, 8 * SEC - 1, HIGH)? == (2, 1)
+    assert feed(mut s, 1, HIGH)? == (3, 1)
+}
+
+test "patience doubles with every step down and ends at a minute" {
+    for (rungs, patience_s) in [(1u32, 8i64), (2, 16), (3, 32), (4, 60)] {
+        let s = shift_for(3)
+        let low = drop_rungs(mut s, rungs)?
+        assert feed(mut s, 0, HIGH)? == low
+        assert feed(mut s, patience_s * SEC - 1, HIGH)? == low
+        assert feed(mut s, 1, HIGH)? != low
+    }
+}
+
+test "every rung on the way up needs its own patience" {
+    let s = shift_for(3)
+    assert drop_rungs(mut s, 2)? == (1, 1)
+    assert feed(mut s, 0, HIGH)? == (1, 1)
+    assert feed(mut s, 16 * SEC, HIGH)? == (2, 1)
+    assert feed(mut s, 16 * SEC - 1, HIGH)? == (2, 1)
+    assert feed(mut s, 1, HIGH)? == (3, 1)
+    assert feed(mut s, 100 * SEC, HIGH)? == (3, 1)
+}
+
+test "one reading that is not full starts the wait over" {
+    let s = shift_for(3)
+    drop_rungs(mut s, 1)?
+    feed(mut s, 0, HIGH)?
+    assert feed(mut s, 7 * SEC, 700)? == (2, 1)
+    assert feed(mut s, 0, HIGH)? == (2, 1)
+    assert feed(mut s, 8 * SEC - 1, HIGH)? == (2, 1)
+    assert feed(mut s, 1, HIGH)? == (3, 1)
+}
+
+test "after a quiet minute the patience is 4 s again" {
+    let s = shift_for(3)
+    drop_rungs(mut s, 3)?
+    assert feed(mut s, 60 * SEC, FINE)? == (1, 2)
+    assert feed(mut s, 0, HIGH)? == (1, 2)
+    assert feed(mut s, 4 * SEC - 1, HIGH)? == (1, 2)
+    assert feed(mut s, 1, HIGH)? == (1, 1)
+}
+
+test "the quiet minute is counted from a step up as well" {
+    let s = shift_for(3)
+    drop_rungs(mut s, 2)?
+    assert feed(mut s, 50 * SEC, HIGH)? == (1, 1)
+    assert feed(mut s, 10 * SEC, HIGH)? == (2, 1)
+    assert feed(mut s, 16 * SEC - 1, HIGH)? == (2, 1)
+    assert feed(mut s, 1, HIGH)? == (3, 1)
+}
+
+test "a step up that lasts a minute forgets the patience, one that fails sooner goes on from it" {
+    for (lasts_ns, patience_s) in [(60 * SEC - 1, 60i64), (60 * SEC, 8)] {
+        let s = shift_for(3)
+        drop_rungs(mut s, 3)?
+        feed(mut s, 60 * SEC, FINE)?
+        feed(mut s, 0, HIGH)?
+        assert feed(mut s, 4 * SEC, HIGH)? == (1, 1)
+        assert feed(mut s, lasts_ns, FINE)? == (1, 1)
+        assert drop_rungs(mut s, 1)? == (1, 2)
+        assert feed(mut s, 0, HIGH)? == (1, 2)
+        assert feed(mut s, patience_s * SEC - 1, HIGH)? == (1, 2)
+        assert feed(mut s, 1, HIGH)? == (1, 1)
+    }
+}
+
+/// An hour of calls every 50 ms in which the requested level always runs dry and the rung below it
+/// keeps the queue full, but for one half-full reading in every `dip` calls. Answers the calls
+/// between one try of the requested level and the next.
+priv fn hour_of_failures(requested: u32, dip: i64) -> Vec<i64> fails { Refused } {
+    let s = shift_for(requested)
+    let between: Vec<i64> = []
+    let last_try: i64 = 0
+    let on_top = true
+    for i in 1i64..=3_600 * 20 {
+        let fill = if on_top { LOW } else if i % dip == 0 { FINE } else { HIGH }
+        let is_top = feed(mut s, SEC / 20, fill)? == (requested, 1)
+        if is_top && !on_top {
+            between.push(i - last_try)
+            last_try = i
+        }
+        on_top = is_top
+    }
+    between
+}
+
+test "a level that always fails is tried after 8, 16, 32 and 60 s, and then once a minute" {
+    let steady = hour_of_failures(3, std.i64.MAX)?
+    for (i, seconds) in [(0u64, 8i64), (1, 16), (2, 32), (3, 60)] {
+        assert steady[i] >= seconds * 20 && steady[i] <= (seconds + 1) * 20
+    }
+    for requested in 1u32..=LEVEL_MAX {
+        for dip in [std.i64.MAX, 400, 90] {
+            let between = hour_of_failures(requested, dip)?
+            assert between.len() >= 55 && between.len() <= 62
+            for i in 4..between.len() {
+                assert between[i] >= 60 * 20 && between[i] <= 65 * 20
+            }
+        }
+    }
+}
+
+test "a rung that fails again right after the step up is not tried sooner than the new patience" {
+    let s = shift_for(3)
+    drop_rungs(mut s, 1)?
+    feed(mut s, 0, HIGH)?
+    assert feed(mut s, 8 * SEC, HIGH)? == (3, 1)
+    assert drop_rungs(mut s, 1)? == (2, 1)
+    assert feed(mut s, 0, HIGH)? == (2, 1)
+    assert feed(mut s, 16 * SEC - 1, HIGH)? == (2, 1)
+    assert feed(mut s, 1, HIGH)? == (3, 1)
+}
+
+test "a changed request starts again at the top with the shortest patience" {
+    let s = shift_for(3)
+    assert drop_rungs(mut s, 4)? == (0, 1)
+    s.requested = 2
+    assert feed(mut s, 0, FINE)? == (2, 1)
+    assert drop_rungs(mut s, 1)? == (1, 1)
+    assert feed(mut s, 0, HIGH)? == (1, 1)
+    assert feed(mut s, 8 * SEC, HIGH)? == (2, 1)
+}
+
+test "only the band of a reading counts" {
+    verify.property(.{ name: "bands", trials: 300 }) { mut t =>
+        let g = draw_governor(mut t, 0)
+        let after = [try govern(g, 0, 0, g.requested), try govern(g, 0, 150, g.requested), try govern(g, 0, 1_000, g.requested)]
+        for fill in 0u32..=1_100 {
+            let band: u64 = if fill < 150 { 0 } else if fill <= 700 { 1 } else { 2 }
+            if (try govern(g, 0, fill, g.requested)) != after[band] { return false }
+        }
+        (try govern(g, 0, std.u32.MAX, g.requested)) == after[2]
+    }
+}
+
+/// Any state the governor can be in at `now_ns`.
+priv fn draw_governor(mut t: std.Tape, now_ns: i64) -> Governor {
+    let requested = t.pick(4).to_u32()
+    let queue = [EVEN, DRAINING, FULL][t.pick(3)]
+    let patience_ns = [0i64, 8, 16, 32, 60][t.pick(5)] * SEC
+    let ages = [t.int_span(0, 70 * SEC), t.int_span(0, 70 * SEC)]
+    Governor {
+        full_since_ns: if queue == FULL { now_ns - ages[0] } else { 0 },
+        stepped_ns: if patience_ns == 0 { 0 } else { now_ns - ages[1] },
+        patience_ns,
+        requested,
+        rung: t.uint_span(0, last_rung(requested).to_u64()).to_u32(),
+        queue,
+        low_calls: if queue == DRAINING { t.uint_span(1, LOW_CALLS.to_u64()).to_u16() } else { 0 },
+        on_trial: if patience_ns == 0 { 0 } else { t.pick(2).to_u16() },
+    }
+}
+
+/// The same state with ages above a minute cut to a minute, and `now_ns` as the start of time.
+priv fn relative(g: Governor, now_ns: i64) -> Governor {
+    Governor {
+        full_since_ns: if g.queue == FULL { std.num.max(g.full_since_ns - now_ns, -60 * SEC) } else { 0 },
+        stepped_ns: if g.patience_ns == 0 { 0 } else { std.num.max(g.stepped_ns - now_ns, -60 * SEC) },
+        ..g
+    }
+}
+
+test "only time differences count, and all ages above a minute are alike" {
+    verify.property(.{ name: "relative time", trials: 20_000 }) { mut t =>
+        let now_ns = t.int_span(-FAR / 2, FAR / 2)
+        let g = draw_governor(mut t, now_ns)
+        let fill = t.pick(1_001).to_u32()
+        let .Ok(a) = try govern(g, now_ns, fill, g.requested) else { return false }
+        let .Ok(b) = try govern(relative(g, now_ns), 0, fill, g.requested) else { return false }
+        a.level == b.level && a.hold_factor == b.hold_factor && relative(a.governor, now_ns) == relative(b.governor, 0)
+    }
+}
+
+test "govern refuses input outside its ranges" {
+    let g = shift_for(3).governor
+    assert (try govern(g, 0, 500, 4)) is .Err(.Argument)
+    assert (try govern(g, std.i64.MAX, 500, 3)) is .Err(.Argument)
+    assert (try govern(Governor { queue: 9, ..g }, 0, 500, 3)) is .Err(.State)
+    assert (try govern(Governor { queue: EVEN, requested: 1, rung: 3, ..g }, 0, 500, 1)) is .Err(.State)
+}

@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+// A trap ends the test run, so reaching the end of these tests is the proof that nothing trapped.
+
+priv fn wild_i64(mut t: std.Tape) -> i64 {
+    match t.pick(7) {
+        0 => t.int_span(-2, 2)
+        1 => std.i64.MIN + t.int_span(0, 2)
+        2 => std.i64.MAX - t.int_span(0, 2)
+        3 => FAR + t.int_span(-2, 2)
+        4 => -FAR + t.int_span(-2, 2)
+        5 => t.int_span(-DAY_PS, DAY_PS)
+        _ => t.int_span(std.i64.MIN, std.i64.MAX)
+    }
+}
+
+priv fn wild_u32(mut t: std.Tape) -> u32 {
+    match t.pick(3) {
+        0 => t.pick(4).to_u32()
+        1 => std.u32.MAX - t.pick(3).to_u32()
+        _ => t.uint_span(0, std.u32.MAX.to_u64()).to_u32()
+    }
+}
+
+/// Mostly `usual`, so that several odd values rarely meet and each one gets past the other checks.
+priv fn or_wild_i64(mut t: std.Tape, usual: i64) -> i64 {
+    if t.pick(12) == 0 { wild_i64(mut t) } else { usual }
+}
+
+priv fn or_wild_u32(mut t: std.Tape, usual: u32) -> u32 {
+    if t.pick(12) == 0 { wild_u32(mut t) } else { usual }
+}
+
+priv fn draw_base(mut t: std.Tape) -> i64 {
+    match t.pick(4) {
+        0 => 0
+        1 => FAR - t.int_span(0, DAY_NS)
+        2 => -FAR + t.int_span(0, DAY_NS)
+        _ => t.int_span(-FAR, FAR)
+    }
+}
+
+test "plan functions never trap, whatever they are given" {
+    let accepted: u64 = 0
+    verify.property(.{ name: "plan any input", trials: 60_000 }) { mut t =>
+        let vsync = draw_base(mut t)
+        let qpc_ns = draw_base(mut t)
+        let media_ns = draw_base(mut t)
+        let day = t.int_span(-DAY_NS, DAY_NS)
+        let period_ps = if t.bool() { t.int_span(PERIOD_MIN_PS, 50 * MS_PS) } else { t.int_span(PERIOD_MIN_PS, PERIOD_MAX_PS) }
+        let vsyncs = t.int_span(-DAY_PS / period_ps, DAY_PS / period_ps)
+        let display = Display {
+            index: or_wild_i64(mut t, std.num.clamp(vsync + vsyncs, -FAR, FAR)),
+            qpc_ns: or_wild_i64(mut t, qpc_ns),
+            period_ps: or_wild_i64(mut t, period_ps),
+        }
+        let clock = Clock {
+            media_ns: or_wild_i64(mut t, media_ns),
+            qpc_ns: or_wild_i64(mut t, std.num.clamp(qpc_ns + day, -FAR, FAR)),
+            rate_permille: or_wild_u32(mut t, t.uint_span(RATE_MIN.to_u64(), RATE_MAX.to_u64()).to_u32()),
+            running: t.pick(3).to_u32(),
+        }
+        let pace = Pace {
+            vsync: or_wild_i64(mut t, vsync),
+            media_ns: or_wild_i64(mut t, media_ns),
+            media_ps: or_wild_u32(mut t, t.pick(1_000).to_u32()),
+            hold: or_wild_u32(mut t, t.uint_span(1, HOLD_MAX.to_u64()).to_u32()),
+            phase: or_wild_u32(mut t, t.uint_span(1, 2).to_u32()),
+            usual: or_wild_u32(mut t, t.uint_span(0, 400).to_u32()),
+        }
+        let c = Cadence { smooth: or_wild_u32(mut t, 1), hold: or_wild_u32(mut t, 3), out_mhz: wild_u32(mut t), reserved: wild_u32(mut t) }
+        let pts_ns = or_wild_i64(mut t, std.num.clamp(media_ns + t.int_span(-DAY_NS, DAY_NS), -FAR, FAR))
+        let duration_ns = or_wild_i64(mut t, t.int_span(0, DAY_NS))
+        if (try start(c, display, clock, pts_ns, or_wild_u32(mut t, 2))) is .Ok(begun) {
+            accepted += 1
+            let _ = try smooth(begun, display, clock)
+            let _ = try film(begun, display, clock, pts_ns, duration_ns)
+        }
+        if (try smooth(pace, display, clock)) is .Ok(next) {
+            accepted += 1
+            let _ = try smooth(next.pace, display, clock)
+        }
+        if (try film(pace, display, clock, pts_ns, duration_ns)) is .Ok(next) {
+            accepted += 1
+            let _ = try film(next.pace, Display { period_ps: PERIOD_MAX_PS, ..display }, clock, pts_ns, duration_ns)
+        }
+        if (try slip(pace, or_wild_i64(mut t, t.int_span(-SLIP_MAX, SLIP_MAX)))) is .Ok(moved) {
+            accepted += 1
+            let _ = try smooth(moved, display, clock)
+            let _ = try film(moved, display, clock, pts_ns, duration_ns)
+        }
+        true
+    }
+    assert accepted > 60_000
+}
+
+test "no corner of the accepted ranges makes a plan trap" {
+    let accepted: u64 = 0
+    for vsync in [-FAR, 0, FAR - 1_000_000] {
+        for period_ps in [PERIOD_MIN_PS, PERIOD_MAX_PS] {
+            for index_side in [-1i64, 0, 1] {
+                let index = std.num.clamp(vsync + index_side * (DAY_PS / period_ps), -FAR, FAR)
+                for qpc_ns in [-FAR, 0, FAR] {
+                    for reading_side in [-1i64, 0, 1] {
+                        for media_ns in [-FAR, 0, FAR - 200_000_000_000_000] {
+                            for heard_ns in [-FAR, media_ns, FAR] {
+                                for rate_permille in [RATE_MIN, RATE_MAX] {
+                                    let display = Display { index, qpc_ns, period_ps }
+                                    let clock = Clock { media_ns: heard_ns, qpc_ns: std.num.clamp(qpc_ns + reading_side * DAY_NS, -FAR, FAR), rate_permille, running: 1 }
+                                    accepted += corner(vsync, media_ns, display, clock)
+                                    accepted += corner(vsync, media_ns, display, Clock { running: 0, ..clock })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert accepted > 100_000
+}
+
+/// How many calls this corner accepts.
+priv fn corner(vsync: i64, media_ns: i64, display: Display, clock: Clock) -> u64 {
+    let accepted: u64 = 0
+    for phase in [ANCHORED, ROLLING] {
+        for hold in [1u32, HOLD_MAX] {
+            let pace = Pace { vsync, media_ns, media_ps: 999, hold, phase, usual: if hold == 1 { 0 } else { USUAL_MAX } }
+            if (try smooth(pace, display, clock)) is .Ok(_) { accepted += 1 }
+            for vsyncs in [-SLIP_MAX, SLIP_MAX] {
+                if (try slip(pace, vsyncs)) is .Ok(moved) {
+                    accepted += 1
+                    let _ = try smooth(moved, display, clock)
+                    let _ = try film(moved, display, clock, media_ns, 1)
+                }
+            }
+            for pts_side in [-1i64, 0, 1] {
+                let pts_ns = std.num.clamp(media_ns + pts_side * DAY_NS, -FAR, FAR)
+                for duration_ns in [0i64, 1, DAY_NS] {
+                    if (try film(pace, display, clock, pts_ns, duration_ns)) is .Ok(next) {
+                        accepted += 1
+                        let slower = Display { index: next.pace.vsync, period_ps: PERIOD_MAX_PS, ..display }
+                        let _ = try film(next.pace, slower, clock, pts_ns, duration_ns)
+                    }
+                }
+            }
+        }
+    }
+    for lead in [0u32, LEAD_MAX] {
+        if (try start(TWO_VSYNCS, display, clock, media_ns, lead)) is .Ok(_) { accepted += 1 }
+    }
+    accepted
+}
+
+test "cadence, locate and govern never trap, whatever they are given" {
+    let accepted: u64 = 0
+    verify.property(.{ name: "other any input", trials: 60_000 }) { mut t =>
+        if (try cadence(wild_u32(mut t), wild_u32(mut t), wild_u32(mut t), wild_u32(mut t), wild_u32(mut t))) is .Ok(_) { accepted += 1 }
+        if (try locate(wild_i64(mut t), wild_i64(mut t), wild_i64(mut t), or_wild_u32(mut t, 20))) is .Ok(_) { accepted += 1 }
+        let governor = Governor {
+            full_since_ns: or_wild_i64(mut t, draw_base(mut t)),
+            stepped_ns: or_wild_i64(mut t, draw_base(mut t)),
+            patience_ns: or_wild_i64(mut t, 8_000_000_000),
+            requested: or_wild_u32(mut t, t.pick(4).to_u32()),
+            rung: or_wild_u32(mut t, t.pick(5).to_u32()),
+            queue: or_wild_u32(mut t, t.pick(4).to_u32()),
+            low_calls: or_wild_u32(mut t, t.pick(4).to_u32()).to_u16(),
+            on_trial: or_wild_u32(mut t, t.pick(2).to_u32()).to_u16(),
+        }
+        if (try govern(governor, or_wild_i64(mut t, draw_base(mut t)), or_wild_u32(mut t, t.pick(1_001).to_u32()), or_wild_u32(mut t, t.pick(4).to_u32()))) is .Ok(_) { accepted += 1 }
+        true
+    }
+    assert accepted > 20_000
+}

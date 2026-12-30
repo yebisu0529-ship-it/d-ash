@@ -1,0 +1,17 @@
+Additional permission under GNU GPL version 3 section 7
+
+If you modify this program, or any covered work, by linking or combining it with libraries of NVIDIA Corporation
+(the NVIDIA Video Effects SDK, NVIDIA NGX with DLSS and its features, the NVIDIA Optical Flow SDK, the NVIDIA Video
+Codec SDK, the CUDA Toolkit, the drivers of NVIDIA's graphics cards, or modified versions of these libraries),
+containing parts covered by the terms of NVIDIA's licences, the licensors of this program grant you additional
+permission to convey the resulting work. The Corresponding Source of such a combination need not include the source
+of those libraries.
+
+You may remove this permission from your copy. It gives you no rights in NVIDIA's libraries: those come from
+NVIDIA's licences alone.
+
+
+日本語の要約（効力があるのは上の英文です）
+
+このプログラムは GPL-3.0-or-later です。それに加えて、NVIDIAのライブラリと組み合わせたものを配ることを認めます。
+NVIDIAのライブラリを使う権利は、NVIDIAの使用許諾からだけ得られます。

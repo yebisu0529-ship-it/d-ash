@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+/// 100 Hz, so that a vsync is 10 ms.
+priv const SCREEN: Display = Display { index: 1_000, qpc_ns: 7_000_000_000, period_ps: 10_000_000_000 }
+priv const MS: i64 = 1_000_000
+priv const NOW: i64 = 7_000_000_000
+priv const PER_FRAME: Cadence = Cadence { smooth: 0, hold: 0, out_mhz: 24_000, reserved: 0 }
+priv const TWO_VSYNCS: Cadence = Cadence { smooth: 1, hold: 2, out_mhz: 50_000, reserved: 0 }
+
+priv fn sound(media_ns: i64, qpc_ns: i64) -> Clock {
+    Clock { media_ns, qpc_ns, rate_permille: 1_000, running: 1 }
+}
+
+/// Its media time is nonsense on purpose.
+priv fn silence(qpc_ns: i64) -> Clock {
+    Clock { media_ns: std.i64.MIN, qpc_ns, rate_permille: 1_000, running: 0 }
+}
+
+test "without sound the first slot comes the lead after the next vsync, then one every hold" {
+    let clock = silence(NOW + 25 * MS)
+    let first = smooth(start(TWO_VSYNCS, SCREEN, clock, 5 * MS, 2)?, SCREEN, clock)?
+    assert first.slot == Slot { vsync: 1_005, media_ns: 5 * MS, gap: 2, flags: 0 }
+    let second = smooth(first.pace, SCREEN, clock)?
+    assert second.slot == Slot { vsync: 1_007, media_ns: 25 * MS, gap: 2, flags: 0 }
+    let third = smooth(second.pace, SCREEN, clock)?
+    assert third.slot == Slot { vsync: 1_009, media_ns: 45 * MS, gap: 2, flags: 0 }
+}
+
+test "the next vsync is the one after the clock's moment, also when that moment is a vsync or lies before the observed one" {
+    let on_vsync = silence(NOW + 20 * MS)
+    assert smooth(start(TWO_VSYNCS, SCREEN, on_vsync, 0, 0)?, SCREEN, on_vsync)?.slot.vsync == 1_003
+    let before = silence(NOW - 25 * MS)
+    assert smooth(start(TWO_VSYNCS, SCREEN, before, 0, 0)?, SCREEN, before)?.slot.vsync == 998
+}
+
+test "with sound the first slot takes the vsync closest to the moment its media time is heard" {
+    let clock = sound(0, NOW + 25 * MS)
+    assert smooth(start(TWO_VSYNCS, SCREEN, clock, 93 * MS, 2)?, SCREEN, clock)?.slot == Slot { vsync: 1_012, media_ns: 93 * MS, gap: 2, flags: 0 }
+    assert film(start(PER_FRAME, SCREEN, clock, 88 * MS, 2)?, SCREEN, clock, 88 * MS, 40 * MS)?.slot == Slot { vsync: 1_011, media_ns: 88 * MS, gap: 4, flags: 0 }
+    let double_speed = Clock { rate_permille: 2_000, ..clock }
+    assert smooth(start(TWO_VSYNCS, SCREEN, double_speed, 93 * MS, 2)?, SCREEN, double_speed)?.slot.vsync == 1_007
+}
+
+test "the lead wins over the sound clock" {
+    let clock = sound(0, NOW + 25 * MS)
+    assert smooth(start(TWO_VSYNCS, SCREEN, clock, 93 * MS, 12)?, SCREEN, clock)?.slot.vsync == 1_015
+    let late = film(start(PER_FRAME, SCREEN, clock, -5_000 * MS, 12)?, SCREEN, clock, -5_000 * MS, 40 * MS)?
+    assert late.slot.vsync == 1_015 && late.slot.flags & SKIP == 0
+}
+
+/// A plan with a slot at vsync 1_010 that shows 100 ms, in step with a sound clock that reads 0 at NOW.
+priv fn in_step(cadence: Cadence) -> Pace fails { Refused } {
+    let clock = sound(0, NOW)
+    let begun = start(cadence, SCREEN, clock, 100 * MS, 0)?
+    if cadence.smooth == 1 { smooth(begun, SCREEN, clock)?.pace } else { film(begun, SCREEN, clock, 100 * MS, 40 * MS)?.pace }
+}
+
+test "an error of 80 ms is bent back by at most 0.5 % of a step, one nanosecond more is jumped over" {
+    let begun = in_step(TWO_VSYNCS)?
+    let nominal = 20 * MS
+
+    let behind = smooth(begun, SCREEN, sound(80 * MS, NOW))?.slot
+    assert behind.flags == 0 && behind.gap == 2
+    let faster = behind.media_ns - 100 * MS - nominal
+    assert faster > 0 && faster * 200 <= nominal
+    let far_behind = smooth(begun, SCREEN, sound(80 * MS + 1, NOW))?.slot
+    assert far_behind == Slot { vsync: 1_012, media_ns: 200 * MS + 1, gap: 2, flags: RESYNC }
+
+    let ahead = smooth(begun, SCREEN, sound(-80 * MS, NOW))?.slot
+    assert ahead.flags == 0 && ahead.gap == 2
+    let slower = 100 * MS + nominal - ahead.media_ns
+    assert slower > 0 && slower * 200 <= nominal
+    let far_ahead = smooth(begun, SCREEN, sound(-80 * MS - 1, NOW))?.slot
+    assert far_ahead == Slot { vsync: 1_012, media_ns: 40 * MS - 1, gap: 2, flags: RESYNC }
+}
+
+test "without sound no step is bent" {
+    let next = smooth(in_step(TWO_VSYNCS)?, SCREEN, silence(NOW))?.slot
+    assert next == Slot { vsync: 1_012, media_ns: 120 * MS, gap: 2, flags: 0 }
+}
+
+test "speed changes how much media time one slot covers" {
+    let fast = Clock { rate_permille: 1_500, ..silence(NOW) }
+    assert smooth(in_step(TWO_VSYNCS)?, SCREEN, fast)?.slot.media_ns == 130 * MS
+    assert film(in_step(PER_FRAME)?, SCREEN, fast, 160 * MS, 60 * MS)?.slot.gap == 4
+}
+
+test "a film waits when the sound falls back, and skips frames when it runs ahead" {
+    let begun = in_step(PER_FRAME)?
+    let close = film(begun, SCREEN, sound(80 * MS, NOW), 140 * MS, 40 * MS)?.slot
+    assert close == Slot { vsync: 1_014, media_ns: 140 * MS, gap: 4, flags: 0 }
+
+    let fell_back = film(begun, SCREEN, sound(-200 * MS, NOW), 140 * MS, 40 * MS)?.slot
+    assert fell_back == Slot { vsync: 1_034, media_ns: 140 * MS, gap: 24, flags: RESYNC }
+
+    let ahead = sound(150 * MS, NOW)
+    let late = film(begun, SCREEN, ahead, 140 * MS, 40 * MS)?
+    assert late.slot == Slot { vsync: 1_010, media_ns: 140 * MS, gap: 0, flags: RESYNC | SKIP }
+    let later = film(late.pace, SCREEN, ahead, 180 * MS, 40 * MS)?
+    assert later.slot == Slot { vsync: 1_010, media_ns: 180 * MS, gap: 0, flags: SKIP }
+    let still = film(later.pace, SCREEN, ahead, 220 * MS, 40 * MS)?
+    assert still.slot.flags == SKIP
+    let caught_up = film(still.pace, SCREEN, ahead, 260 * MS, 40 * MS)?
+    assert caught_up.slot == Slot { vsync: 1_011, media_ns: 260 * MS, gap: 1, flags: 0 }
+}
+
+/// The holds of the first `count` shown frames without sound, starting with the second one.
+priv fn holds(refresh_hz: i64, fps: Fps, count: u64) -> Vec<i64> fails { Refused } {
+    let w = World { period_ps: period_of(refresh_hz), running: 0, ..QUIET }
+    let screen = screen_at(w, 0)
+    let clock = silence(EPOCH_NS)
+    let pace = film(start(PER_FRAME, screen, clock, pts_of(fps, 0), 1)?, screen, clock, pts_of(fps, 0), 0)?.pace
+    let found: Vec<i64> = []
+    let frame: i64 = 1
+    while found.len() < count {
+        let next = film(pace, screen, clock, pts_of(fps, frame), pts_of(fps, frame + 1) - pts_of(fps, frame))?
+        pace = next.pace
+        frame += 1
+        if next.slot.flags & SKIP == 0 { found.push(next.slot.gap.to_i64()) }
+    }
+    found
+}
+
+test "known pairs of film and monitor give their known patterns" {
+    assert holds(360, Fps { num: 24, den: 1 }, 6)? == [15, 15, 15, 15, 15, 15]
+    assert holds(120, Fps { num: 24, den: 1 }, 6)? == [5, 5, 5, 5, 5, 5]
+    assert holds(360, Fps { num: 25, den: 1 }, 6)? == [14, 15, 14, 14, 15, 14]
+    assert holds(60, Fps { num: 60, den: 1 }, 6)? == [1, 1, 1, 1, 1, 1]
+}
+
+test "a film with two and a half vsyncs a frame alternates strictly" {
+    for refresh_hz in [60i64, 120, 360] {
+        let fps = Fps { num: refresh_hz * 2, den: 5 }
+        let found = holds(refresh_hz, fps, 500)?
+        for i in 1..found.len() {
+            assert found[i] + found[i - 1] == 5 && found[i] != found[i - 1]
+        }
+    }
+}
+
+test "a film faster than the monitor shows one frame at every vsync" {
+    assert holds(60, Fps { num: 120, den: 1 }, 6)? == [1, 1, 1, 1, 1, 1]
+    assert holds(60, Fps { num: 240, den: 1 }, 6)? == [1, 1, 1, 1, 1, 1]
+    assert holds(60, Fps { num: 100, den: 1 }, 6)? == [1, 1, 1, 1, 1, 1]
+}
+
+test "a frame of unknown duration takes the nearest vsync" {
+    let begun = in_step(PER_FRAME)?
+    assert film(begun, SCREEN, silence(NOW), 146 * MS, 0)?.slot.gap == 5
+    assert film(begun, SCREEN, silence(NOW), 146 * MS, 40 * MS)?.slot.gap == 4
+    assert film(begun, SCREEN, silence(NOW), 104 * MS, 0)?.slot.flags == SKIP
+}
+
+test "a slip moves every later slot by the same amount, later or earlier" {
+    let clock = sound(0, NOW)
+    for vsyncs in [3i64, -1, -3] {
+        let smooth_slot = smooth(slip(in_step(TWO_VSYNCS)?, vsyncs)?, SCREEN, clock)?.slot
+        assert smooth_slot.vsync == 1_012 + vsyncs && smooth_slot.gap == 2 && smooth_slot.flags == 0
+        let film_slot = film(slip(in_step(PER_FRAME)?, vsyncs)?, SCREEN, clock, 140 * MS, 40 * MS)?.slot
+        assert film_slot == Slot { vsync: 1_014 + vsyncs, media_ns: 140 * MS, gap: 4, flags: 0 }
+        let not_begun = start(TWO_VSYNCS, SCREEN, silence(NOW), 0, 4)?
+        assert smooth(slip(not_begun, vsyncs)?, SCREEN, silence(NOW))?.slot.vsync == 1_005 + vsyncs
+    }
+}
+
+test "a slip far back lets the picture wait for the sound instead of showing it early" {
+    let clock = sound(0, NOW)
+    let back = smooth(slip(in_step(TWO_VSYNCS)?, -50)?, SCREEN, clock)?.slot
+    assert back == Slot { vsync: 962, media_ns: -380 * MS, gap: 2, flags: RESYNC }
+    let waits = film(slip(in_step(PER_FRAME)?, -50)?, SCREEN, clock, 140 * MS, 40 * MS)?.slot
+    assert waits == Slot { vsync: 1_014, media_ns: 140 * MS, gap: 54, flags: RESYNC }
+}
+
+test "after any slip up to a billion vsyncs either way the next slot follows the moved one" {
+    verify.property(.{ name: "slip", trials: 20_000 }) { mut t =>
+        let magnitude = [1i64, 100, 1_000_000, SLIP_MAX][t.pick(4)]
+        let vsyncs = t.int_span(-magnitude, magnitude)
+        // The monitor's own count has moved as far, or there is no sound to compare with.
+        let screen = Display { index: SCREEN.index + vsyncs, ..SCREEN }
+        let clock = if t.bool() { sound(0, NOW) } else { silence(NOW) }
+        let .Ok(as_smooth) = try in_step(TWO_VSYNCS) else { return false }
+        let .Ok(as_film) = try in_step(PER_FRAME) else { return false }
+        let .Ok(moved_smooth) = try slip(as_smooth, vsyncs) else { return false }
+        let .Ok(moved_film) = try slip(as_film, vsyncs) else { return false }
+        let .Ok(a) = try smooth(moved_smooth, screen, clock) else { return false }
+        let .Ok(b) = try film(moved_film, screen, clock, 140 * MS, 40 * MS) else { return false }
+        a.slot == Slot { vsync: 1_012 + vsyncs, media_ns: 120 * MS, gap: 2, flags: 0 }
+            && b.slot == Slot { vsync: 1_014 + vsyncs, media_ns: 140 * MS, gap: 4, flags: 0 }
+    }
+}
+
+test "a slip of more than a billion vsyncs is refused" {
+    let begun = in_step(TWO_VSYNCS)?
+    assert (try slip(begun, SLIP_MAX)) is .Ok(_)
+    assert (try slip(begun, -SLIP_MAX)) is .Ok(_)
+    for vsyncs in [SLIP_MAX + 1, -SLIP_MAX - 1, std.i64.MAX, std.i64.MIN] {
+        assert (try slip(begun, vsyncs)) is .Err(.Argument)
+    }
+}
+
+test "after a slip either way the picture returns to the sound without a jump" {
+    let w = World { period_ps: period_of(360), ..QUIET }
+    let c = cadence(360_000, 24, 1, 120_000, 1)?
+    let noise = Noise { state: 1 }
+    let clock = sound_at(w, 0, 0, mut noise)
+    for vsyncs in [20i64, -20] {
+        let begun = smooth(start(c, screen_at(w, 0), clock, EPOCH_MEDIA_NS + 100 * MS, 0)?, screen_at(w, 0), clock)?
+        let pace = slip(begun.pace, vsyncs)?
+        let error_ns: i64 = 0
+        for _ in 0u64..120 * 20 {
+            let next = smooth(pace, screen_at(w, 0), clock)?
+            assert next.slot.gap == 3 && next.slot.flags == 0
+            pace = next.pace
+            error_ns = heard_ps(w, time_ps(w, next.slot.vsync)) / 1_000 - (next.slot.media_ns - EPOCH_MEDIA_NS)
+        }
+        assert error_ns.abs() < MS / 10
+    }
+}
+
+/// The media time the sound clock has at `vsync`, in picoseconds after the epoch.
+priv fn reading_ps(d: Display, c: Clock, vsync: i64) -> i64 {
+    let real_ps = (vsync - d.index) * d.period_ps + (d.qpc_ns - c.qpc_ns) * 1_000
+    (c.media_ns - EPOCH_MEDIA_NS) * 1_000 + exact_mul_div(real_ps, c.rate_permille.to_i64(), 1_000)
+}
+
+/// One step of a clock that jumps, stops, starts and changes speed.
+priv fn draw_trouble(mut t: std.Tape, mut offset_ns: i64, now_ns: i64, clock: Clock) -> Clock {
+    let next = clock
+    match t.pick(12) {
+        0 => offset_ns += t.int_span(-400 * MS, 400 * MS)
+        1 => next.running = 1 - clock.running
+        2 => next.rate_permille = t.uint_span(250, 4_000).to_u32()
+        _ => ()
+    }
+    next.media_ns = EPOCH_MEDIA_NS + now_ns + offset_ns + t.int_span(-JITTER_NS, JITTER_NS)
+    next.qpc_ns = EPOCH_NS + now_ns
+    next
+}
+
+test "whatever the sound does, a smooth slot keeps its hold, moves on by its step within 0.5 %, and is never more than 80 ms off" {
+    verify.property(.{ name: "smooth storm", trials: 300 }) { mut t =>
+        let period_ps = period_of(t.int_span(24, 500))
+        let w = World { period_ps, ..QUIET }
+        let hold = t.uint_span(1, 6).to_u32()
+        let clock = Clock { media_ns: EPOCH_MEDIA_NS, qpc_ns: EPOCH_NS, rate_permille: 1_000, running: t.pick(2).to_u32() }
+        let offset_ns: i64 = 0
+        let .Ok(begun) = try start(Cadence { smooth: 1, hold, out_mhz: 0, reserved: 0 }, screen_at(w, 0), clock, EPOCH_MEDIA_NS, 3) else { return false }
+        let pace = begun
+        let last: Option<Slot> = .None
+        for _ in 0..80 {
+            let now_ps = if last is .Some(slot) { time_ps(w, slot.vsync) } else { 0 }
+            clock = draw_trouble(mut t, mut offset_ns, now_ps / 1_000, clock)
+            let slipped = if t.pick(8) == 0 { t.int_span(-40, 40) } else { 0 }
+            let .Ok(moved) = try slip(pace, slipped) else { return false }
+            let display = screen_at(w, now_ps)
+            let .Ok(next) = try smooth(moved, display, clock) else { return false }
+            pace = next.pace
+            let slot = next.slot
+            let resync = slot.flags & RESYNC != 0
+            if slot.gap != hold || slot.flags & SKIP != 0 { return false }
+            let heard_ps = reading_ps(display, clock, slot.vsync)
+            let shown_ps = (slot.media_ns - EPOCH_MEDIA_NS) * 1_000
+            if clock.running == 1 && !within(heard_ps - shown_ps, 80 * MS_PS + 1_000) { return false }
+            if clock.running == 0 && resync { return false }
+            if resync && !within(heard_ps - shown_ps, 1_000) { return false }
+            if last is .Some(before) {
+                if slot.vsync != before.vsync + slipped + hold.to_i64() { return false }
+                let nominal_ps = exact_mul_div(hold.to_i64() * period_ps, clock.rate_permille.to_i64(), 1_000)
+                let planned_ps = (before.media_ns - EPOCH_MEDIA_NS) * 1_000 + nominal_ps
+                let bend_ps = shown_ps - planned_ps
+                if !resync && (bend_ps.abs() * 200 > nominal_ps || slot.media_ns <= before.media_ns) { return false }
+                // The caller sees whole nanoseconds, so the border itself is blurred by two of them.
+                let is_far = clock.running == 1 && !within(heard_ps - planned_ps, 80 * MS_PS + 2_000)
+                let is_near = clock.running == 0 || within(heard_ps - planned_ps, 80 * MS_PS - 2_000)
+                if is_far && !resync || is_near && resync { return false }
+            }
+            last = .Some(slot)
+        }
+        true
+    }
+}
+
+test "whatever the sound does, film slots move forward, skipped frames change nothing, and a shown frame is at most 80 ms and 0.75 vsync off" {
+    verify.property(.{ name: "film storm", trials: 300 }) { mut t =>
+        let period_ps = period_of(t.int_span(24, 500))
+        let w = World { period_ps, ..QUIET }
+        let duration_ns = SECOND_PS / 1_000 / t.int_span(10, 130)
+        let clock = Clock { media_ns: EPOCH_MEDIA_NS, qpc_ns: EPOCH_NS, rate_permille: 1_000, running: t.pick(2).to_u32() }
+        let offset_ns: i64 = 0
+        let pts_ns = EPOCH_MEDIA_NS
+        let .Ok(begun) = try start(PER_FRAME, screen_at(w, 0), clock, pts_ns, 3) else { return false }
+        let pace = begun
+        let last: Option<Slot> = .None
+        for _ in 0..80 {
+            let now_ps = if last is .Some(slot) { time_ps(w, slot.vsync) } else { 0 }
+            clock = draw_trouble(mut t, mut offset_ns, now_ps / 1_000, clock)
+            let slipped = if t.pick(8) == 0 { t.int_span(-40, 40) } else { 0 }
+            let .Ok(moved) = try slip(pace, slipped) else { return false }
+            let display = screen_at(w, now_ps)
+            let .Ok(next) = try film(moved, display, clock, pts_ns, duration_ns) else { return false }
+            pace = next.pace
+            let slot = next.slot
+            let skipped = slot.flags & SKIP != 0
+            if slot.media_ns != pts_ns || clock.running == 0 && slot.flags & RESYNC != 0 { return false }
+            if last is .Some(before) {
+                let from = before.vsync + slipped
+                if slot.vsync != from + slot.gap.to_i64() || skipped != (slot.gap == 0) { return false }
+                let off_ps = reading_ps(display, clock, slot.vsync) - (pts_ns - EPOCH_MEDIA_NS) * 1_000
+                let vsync_ps = exact_mul_div(period_ps, clock.rate_permille.to_i64(), 1_000)
+                if clock.running == 1 && !skipped && !within(off_ps, 80 * MS_PS + vsync_ps * 3 / 4 + 10_000) { return false }
+            } else if skipped || slot.gap == 0 {
+                return false
+            }
+            last = .Some(slot)
+            pts_ns += if t.pick(30) == 0 { t.int_span(-500 * MS, 500 * MS) } else { duration_ns }
+        }
+        true
+    }
+}
+
+test "a plan does not depend on where its numbers start" {
+    verify.property(.{ name: "epochs", trials: 200 }) { mut t =>
+        let period_ps = t.int_span(PERIOD_MIN_PS, 50 * MS_PS)
+        let c = if t.bool() { TWO_VSYNCS } else { PER_FRAME }
+        let dv = t.int_span(-FAR / 2, FAR / 2)
+        let dq = t.int_span(-FAR / 2, FAR / 2)
+        let dm = t.int_span(-FAR / 2, FAR / 2)
+        let near = Display { index: 0, qpc_ns: 0, period_ps }
+        let far = Display { index: dv, qpc_ns: dq, period_ps }
+        let clock = Clock { media_ns: 0, qpc_ns: t.int_span(0, 20 * MS), rate_permille: t.uint_span(250, 4_000).to_u32(), running: 1 }
+        let .Ok(a0) = try start(c, near, clock, 100 * MS, 1) else { return false }
+        let .Ok(b0) = try start(c, far, clock.moved(dm, dq), 100 * MS + dm, 1) else { return false }
+        let a = a0
+        let b = b0
+        for i in 0i64..60 {
+            let jittered = Clock { media_ns: t.int_span(-JITTER_NS, JITTER_NS), ..clock }
+            let pts_ns = 100 * MS + i * 41_708_333
+            let x = if c.smooth == 1 { try smooth(a, near, jittered) } else { try film(a, near, jittered, pts_ns, 41_708_333) }
+            let y = if c.smooth == 1 { try smooth(b, far, jittered.moved(dm, dq)) } else { try film(b, far, jittered.moved(dm, dq), pts_ns + dm, 41_708_333) }
+            let .Ok(p) = x else { return false }
+            let .Ok(q) = y else { return false }
+            let expected = Slot { vsync: p.slot.vsync + dv, media_ns: p.slot.media_ns + dm, ..p.slot }
+            if q.slot != expected { return false }
+            a = p.pace
+            b = q.pace
+        }
+        true
+    }
+}
+
+priv fn Clock.moved(c: Clock, media_ns: i64, qpc_ns: i64) -> Clock {
+    Clock { media_ns: c.media_ns + media_ns, qpc_ns: c.qpc_ns + qpc_ns, ..c }
+}
+
+test "a plan that was never started is refused" {
+    let zeroed = Pace { vsync: 0, media_ns: 0, media_ps: 0, hold: 0, phase: 0, usual: 0 }
+    assert (try smooth(zeroed, SCREEN, silence(NOW))) is .Err(.State)
+    assert (try film(zeroed, SCREEN, silence(NOW), 0, 40 * MS)) is .Err(.State)
+    assert (try slip(zeroed, 1)) is .Err(.State)
+    assert (try smooth(in_step(PER_FRAME)?, SCREEN, silence(NOW))) is .Err(.State)
+}
+
+test "plan refuses arguments outside their ranges" {
+    let clock = sound(0, NOW)
+    let begun = in_step(TWO_VSYNCS)?
+    assert (try start(Cadence { hold: 0, ..TWO_VSYNCS }, SCREEN, clock, 0, 0)) is .Err(.Argument)
+    assert (try start(Cadence { hold: 1, ..PER_FRAME }, SCREEN, clock, 0, 0)) is .Err(.Argument)
+    assert (try start(TWO_VSYNCS, SCREEN, clock, 0, LEAD_MAX + 1)) is .Err(.Argument)
+    assert (try smooth(begun, Display { period_ps: 0, ..SCREEN }, clock)) is .Err(.Argument)
+    assert (try smooth(begun, Display { index: 1_000_000_000_000, ..SCREEN }, clock)) is .Err(.Argument)
+    assert (try smooth(begun, SCREEN, Clock { rate_permille: 0, ..clock })) is .Err(.Argument)
+    assert (try smooth(begun, SCREEN, sound(0, NOW + 2 * DAY_NS))) is .Err(.Argument)
+    assert (try film(begun, SCREEN, clock, 2 * DAY_NS, 40 * MS)) is .Err(.Argument)
+    assert (try film(begun, SCREEN, clock, 140 * MS, -1)) is .Err(.Argument)
+}

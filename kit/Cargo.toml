@@ -1,0 +1,73 @@
+[package]
+name = "koma_kit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "What the player has to do with Windows and other programs, without an interface: playlists, one window for all files, media keys, \"Open with\", power, clipboard, recycle bin, video sites, NVIDIA's libraries"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+miniz_oxide = "0.9.1"
+# The macros of `windows` name it.
+windows-core = "0.62.2"
+
+[dependencies.windows]
+version = "0.62.2"
+features = [
+    "Foundation",
+    "Media",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# Windows of the tests live on a desktop of their own, where nobody sees them.
+[dev-dependencies.windows]
+version = "0.62.2"
+features = [
+    "Foundation_Collections",
+    "Media_Control",
+    "Win32_System_Ioctl",
+    "Win32_System_StationsAndDesktops",
+]
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "allow"
+
+[lints.clippy]
+missing_safety_doc = "allow"
+too_many_arguments = "allow"

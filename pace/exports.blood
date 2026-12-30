@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+/// The library as C sees it. Every function returns 0, or a negative code and leaves the outputs as
+/// they were:
+///   -1  an argument is null or outside its range, or the plan is more than a day away from the
+///       display or the clock it is given; then only a new start helps
+///   -2  the Pace was never started, or a smooth slot was asked of a Pace without a hold, or the
+///       Governor holds something this library did not write
+/// The pointers are optional ones because null would trap in any other kind, and after a trap the
+/// caller gets 0.
+namespace pace.c
+
+priv fn code(why: pace.Refused) -> i32 {
+    match why {
+        .Argument => -1
+        .State => -2
+    }
+}
+
+@export("koma_pace_cadence")
+pub fn cadence(refresh_mhz: u32, src_num: u32, src_den: u32, max_out_mhz: u32, smooth: u32, out: Option<std.ffi.MutPtr<pace.Cadence>>) -> i32 {
+    let .Some(cadence_at) = out else { return code(.Argument) }
+    let chosen = pace.cadence(refresh_mhz, src_num, src_den, max_out_mhz, smooth) catch { why => return code(why) }
+    provide { std.Unsafe } { cadence_at.write(chosen) }
+    0
+}
+
+@export("koma_pace_start")
+pub fn start(state: Option<std.ffi.MutPtr<pace.Pace>>, cadence: Option<std.ffi.Ptr<pace.Cadence>>, display: Option<std.ffi.Ptr<pace.Display>>, clock: Option<std.ffi.Ptr<pace.Clock>>, first_media_ns: i64, lead_vsyncs: u32) -> i32 {
+    let (.Some(pace_at), .Some(cadence_at), .Some(display_at), .Some(clock_at)) = (state, cadence, display, clock) else { return code(.Argument) }
+    provide { std.Unsafe } {
+        let started = pace.start(cadence_at.read(), display_at.read(), clock_at.read(), first_media_ns, lead_vsyncs) catch { why => return code(why) }
+        pace_at.write(started)
+    }
+    0
+}
+
+@export("koma_pace_smooth")
+pub fn smooth(state: Option<std.ffi.MutPtr<pace.Pace>>, display: Option<std.ffi.Ptr<pace.Display>>, clock: Option<std.ffi.Ptr<pace.Clock>>, slot: Option<std.ffi.MutPtr<pace.Slot>>) -> i32 {
+    let (.Some(pace_at), .Some(display_at), .Some(clock_at), .Some(slot_at)) = (state, display, clock, slot) else { return code(.Argument) }
+    provide { std.Unsafe } {
+        let planned = pace.smooth(pace_at.read(), display_at.read(), clock_at.read()) catch { why => return code(why) }
+        pace_at.write(planned.pace)
+        slot_at.write(planned.slot)
+    }
+    0
+}
+
+@export("koma_pace_film")
+pub fn film(state: Option<std.ffi.MutPtr<pace.Pace>>, display: Option<std.ffi.Ptr<pace.Display>>, clock: Option<std.ffi.Ptr<pace.Clock>>, pts_ns: i64, duration_ns: i64, slot: Option<std.ffi.MutPtr<pace.Slot>>) -> i32 {
+    let (.Some(pace_at), .Some(display_at), .Some(clock_at), .Some(slot_at)) = (state, display, clock, slot) else { return code(.Argument) }
+    provide { std.Unsafe } {
+        let planned = pace.film(pace_at.read(), display_at.read(), clock_at.read(), pts_ns, duration_ns) catch { why => return code(why) }
+        pace_at.write(planned.pace)
+        slot_at.write(planned.slot)
+    }
+    0
+}
+
+@export("koma_pace_slip")
+pub fn slip(state: Option<std.ffi.MutPtr<pace.Pace>>, vsyncs: i64) -> i32 {
+    let .Some(pace_at) = state else { return code(.Argument) }
+    provide { std.Unsafe } {
+        let moved = pace.slip(pace_at.read(), vsyncs) catch { why => return code(why) }
+        pace_at.write(moved)
+    }
+    0
+}
+
+@export("koma_pace_locate")
+pub fn locate(media_ns: i64, first_pts_ns: i64, second_pts_ns: i64, snap_permille: u32, out: Option<std.ffi.MutPtr<pace.Pick>>) -> i32 {
+    let .Some(pick_at) = out else { return code(.Argument) }
+    let pick = pace.locate(media_ns, first_pts_ns, second_pts_ns, snap_permille) catch { why => return code(why) }
+    provide { std.Unsafe } { pick_at.write(pick) }
+    0
+}
+
+/// Zero the Governor before its first call.
+@export("koma_pace_govern")
+pub fn govern(state: Option<std.ffi.MutPtr<pace.Governor>>, now_ns: i64, fill_permille: u32, requested: u32, level: Option<std.ffi.MutPtr<u32>>, hold_factor: Option<std.ffi.MutPtr<u32>>) -> i32 {
+    let (.Some(governor_at), .Some(level_at), .Some(factor_at)) = (state, level, hold_factor) else { return code(.Argument) }
+    provide { std.Unsafe } {
+        let governed = pace.govern(governor_at.read(), now_ns, fill_permille, requested) catch { why => return code(why) }
+        governor_at.write(governed.governor)
+        level_at.write(governed.level)
+        factor_at.write(governed.hold_factor)
+    }
+    0
+}

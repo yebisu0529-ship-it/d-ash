@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+test "between two frames" {
+    assert locate(1_000, 1_000, 2_000, 0)? == Pick { kind: PICK_FIRST, step: 0.0 }
+    assert locate(1_250, 1_000, 2_000, 0)? == Pick { kind: PICK_BLEND, step: 0.25 }
+    assert locate(2_000, 1_000, 2_000, 0)? == Pick { kind: PICK_SECOND, step: 1.0 }
+    assert locate(2_001, 1_000, 2_000, 0)?.kind == PICK_PAST
+    assert locate(999, 1_000, 2_000, 0)?.kind == PICK_BEFORE
+}
+
+test "a media time close to a source frame shows that frame" {
+    assert locate(1_100, 1_000, 2_000, 100)? == Pick { kind: PICK_FIRST, step: 0.0 }
+    assert locate(1_101, 1_000, 2_000, 100)?.kind == PICK_BLEND
+    assert locate(1_899, 1_000, 2_000, 100)?.kind == PICK_BLEND
+    assert locate(1_900, 1_000, 2_000, 100)? == Pick { kind: PICK_SECOND, step: 1.0 }
+}
+
+/// Which answer the contract gives, by multiplying out.
+priv fn expected_kind(at: i64, span: i64, snap: i64) -> u32 {
+    if at < 0 { return PICK_BEFORE }
+    if at > span { return PICK_PAST }
+    if at * 1_000 <= snap * span { return PICK_FIRST }
+    if (span - at) * 1_000 <= snap * span { return PICK_SECOND }
+    PICK_BLEND
+}
+
+test "every media time around every short pair has exactly the expected answer" {
+    for span in 1i64..=60 {
+        for snap in 0u32..=20 {
+            let last_step: f32 = 0.0
+            for at in -3..=span + 3 {
+                let pick = locate(at - 7, -7, span - 7, snap * 25)?
+                assert pick.kind == expected_kind(at, span, snap.to_i64() * 25)
+                assert pick.step >= last_step && pick.step <= 1.0 || at < 0 && pick.step == 0.0
+                last_step = pick.step
+            }
+        }
+    }
+}
+
+test "pairs that follow each other leave no gap" {
+    verify.property(.{ name: "locate", trials: 20_000 }) { mut t =>
+        let a = t.int_span(-FAR, FAR - 2 * DAY_NS)
+        let b = a + t.int_span(1, DAY_NS)
+        let c = b + t.int_span(1, DAY_NS)
+        let snap = t.uint_span(0, 500).to_u32()
+        let media = t.int_span(a, c)
+        let .Ok(left) = try locate(media, a, b, snap) else { return false }
+        let .Ok(right) = try locate(media, b, c, snap) else { return false }
+        let left_has_it = left.kind <= PICK_SECOND
+        let right_has_it = right.kind <= PICK_SECOND
+        let joint = media != b || left == Pick { kind: PICK_SECOND, step: 1.0 } && right == Pick { kind: PICK_FIRST, step: 0.0 }
+        (left_has_it != right_has_it || media == b) && joint && (left_has_it || left.kind == PICK_PAST) && (right_has_it || right.kind == PICK_BEFORE)
+    }
+}
+
+test "locate refuses input outside its ranges" {
+    assert (try locate(0, 5, 5, 0)) is .Err(.Argument)
+    assert (try locate(0, 5, 4, 0)) is .Err(.Argument)
+    assert (try locate(0, 0, 10, 501)) is .Err(.Argument)
+    assert (try locate(FAR + 1, 0, 10, 0)) is .Err(.Argument)
+    assert (try locate(0, std.i64.MIN, 10, 0)) is .Err(.Argument)
+}

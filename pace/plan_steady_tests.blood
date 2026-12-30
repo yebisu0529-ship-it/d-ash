@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+/// What a viewer could notice.
+@derive(Show)
+priv struct Report {
+    refused: u64
+    resyncs: u64
+    skips: u64
+    /// Slots whose gap, vsync or media time broke a rule that every slot must keep.
+    broken: u64
+    /// Largest distance between picture and sound once the start has settled.
+    error_ps: i64
+    /// Holds after that.
+    shortest: i64
+    longest: i64
+    /// Holds in the whole film that are shorter and longer than the usual one, and how often two
+    /// unusual ones came in a row.
+    shorter: i64
+    longer: i64
+    pairs: i64
+}
+
+priv const NOTHING: Report = Report { refused: 0, resyncs: 0, skips: 0, broken: 0, error_ps: 0, shortest: std.i64.MAX, longest: 0, shorter: 0, longer: 0, pairs: 0 }
+
+/// 3 ms of jitter and half a vsync at the start fade to well below 2 ms in this time.
+priv const SETTLED_PS: i64 = 8 * SECOND_PS
+
+priv fn play_smooth(w: World, cadence: Cadence, slots: i64, seed: u64) -> Report {
+    let report = NOTHING
+    let noise = Noise { state: seed }
+    let hold = cadence.hold.to_i64()
+    let .Ok(first) = try start(cadence, screen_at(w, 0), sound_at(w, 0, 0, mut noise), first_media_ns(w), LEAD) else { return Report { refused: 1, ..report } }
+    let pace = first
+    let last = Slot { vsync: EPOCH_VSYNC, media_ns: 0, gap: 0, flags: 0 }
+    for i in 0..slots {
+        let now_ps = std.num.max(time_ps(w, last.vsync - w.ahead), 0) + bits(mut noise).to_i64().rem_floor(w.period_ps)
+        let .Ok(next) = try smooth(pace, screen_at(w, now_ps), sound_at(w, now_ps, i, mut noise)) else {
+            report.refused += 1
+            break
+        }
+        pace = next.pace
+        let slot = next.slot
+        if slot.flags != 0 { report.resyncs += 1 }
+        if i > 0 {
+            let nominal_ps = hold * w.period_ps
+            let step_ps = (slot.media_ns - last.media_ns) * 1_000
+            let is_even = (step_ps - nominal_ps).abs() * 200 <= nominal_ps
+            if !is_even || slot.vsync - last.vsync != hold { report.broken += 1 }
+        }
+        if slot.gap.to_i64() != hold { report.broken += 1 }
+        let due_ps = time_ps(w, slot.vsync)
+        if due_ps > SETTLED_PS {
+            let error_ps = (slot.media_ns - EPOCH_MEDIA_NS) * 1_000 - heard_ps(w, due_ps)
+            report.error_ps = std.num.max(report.error_ps, error_ps.abs())
+        }
+        last = slot
+    }
+    report
+}
+
+priv fn play_film(w: World, fps: Fps, frames: i64, seed: u64) -> Report {
+    let report = NOTHING
+    let noise = Noise { state: seed }
+    let film_cadence = Cadence { smooth: 0, hold: 0, out_mhz: 0, reserved: 0 }
+    let first_frame = (first_media_ns(w) - EPOCH_MEDIA_NS) * 1_000 * fps.num / fps.den / SECOND_PS + 1
+    let .Ok(first) = try start(film_cadence, screen_at(w, 0), sound_at(w, 0, 0, mut noise), pts_of(fps, first_frame), LEAD) else { return Report { refused: 1, ..report } }
+    let pace = first
+    let last = Slot { vsync: EPOCH_VSYNC, media_ns: 0, gap: 0, flags: 0 }
+    let frame_ps = SECOND_PS * fps.den / fps.num
+    let usual = (frame_ps + w.period_ps / 2) / w.period_ps
+    let was_odd = false
+    for i in 0..frames {
+        let now_ps = std.num.max(time_ps(w, last.vsync - w.ahead), 0) + bits(mut noise).to_i64().rem_floor(w.period_ps)
+        let pts_ns = pts_of(fps, first_frame + i)
+        let duration_ns = pts_of(fps, first_frame + i + 1) - pts_ns
+        let .Ok(next) = try film(pace, screen_at(w, now_ps), sound_at(w, now_ps, i, mut noise), pts_ns, duration_ns) else {
+            report.refused += 1
+            break
+        }
+        pace = next.pace
+        let slot = next.slot
+        if slot.flags & RESYNC != 0 { report.resyncs += 1 }
+        if slot.media_ns != pts_ns { report.broken += 1 }
+        if slot.flags & SKIP != 0 {
+            report.skips += 1
+            if slot.gap != 0 || slot.vsync != last.vsync { report.broken += 1 }
+            continue
+        }
+        if slot.gap == 0 || i > 0 && slot.gap.to_i64() != slot.vsync - last.vsync { report.broken += 1 }
+        let hold = slot.gap.to_i64()
+        let due_ps = time_ps(w, slot.vsync)
+        if due_ps > SETTLED_PS {
+            let error_ps = pts_ns * 1_000 - EPOCH_MEDIA_NS * 1_000 - heard_ps(w, due_ps)
+            report.error_ps = std.num.max(report.error_ps, error_ps.abs())
+            report.shortest = std.num.min(report.shortest, hold)
+            report.longest = std.num.max(report.longest, hold)
+        }
+        if hold < usual { report.shorter += 1 }
+        if hold > usual { report.longer += 1 }
+        let is_odd = hold != usual
+        if is_odd && was_odd { report.pairs += 1 }
+        was_odd = is_odd
+        last = slot
+    }
+    report
+}
+
+priv fn draw_world(mut t: std.Tape, period_ps: i64) -> World {
+    World {
+        period_ps,
+        drift_ppm: t.int_span(-200, 200),
+        jitter_ns: t.int_span(0, JITTER_NS),
+        tooth: if t.pick(3) == 0 { t.int_span(2, 40) } else { 0 },
+        ahead: t.int_span(0, 60),
+        running: 1,
+    }
+}
+
+test "smooth playback stays within 2 ms of a drifting, jittering sound clock and never changes a step by more than 0.5 %" {
+    verify.property(.{ name: "smooth steady", trials: 400 }) { mut t =>
+        let hz = t.int_span(60, 480)
+        let w = draw_world(mut t, period_of(hz))
+        let .Ok(c) = try cadence((hz * 1_000).to_u32(), 24, 1, 120_000, 1) else { return false }
+        let slots = 90 * c.out_mhz.to_i64() / 1_000
+        let r = play_smooth(w, c, slots, t.draw<u64>())
+        t.show("world", w)
+        t.show("report", r)
+        c.smooth == 1 && r.refused == 0 && r.resyncs == 0 && r.broken == 0 && r.error_ps <= 2 * MS_PS
+    }
+}
+
+test "24 fps on 360 Hz is held for 15 vsyncs however the clock jitters, but for one or two while the start settles, never 14 and 16" {
+    verify.property(.{ name: "film 24", trials: 400 }) { mut t =>
+        let w = World { drift_ppm: 0, ..draw_world(mut t, period_of(360)) }
+        let r = play_film(w, Fps { num: 24, den: 1 }, 24 * 90, t.draw<u64>())
+        t.show("world", w)
+        t.show("report", r)
+        r.refused == 0 && r.resyncs == 0 && r.skips == 0 && r.broken == 0 && r.pairs == 0 && r.shorter + r.longer <= 2 && (r.shorter == 0 || r.longer == 0)
+    }
+}
+
+test "23.976 fps on 360 Hz is 15 with a 16 about once in 66 frames, never two in a row" {
+    verify.property(.{ name: "film 23.976", trials: 400 }) { mut t =>
+        let w = World { drift_ppm: 0, ..draw_world(mut t, period_of(360)) }
+        let frames: i64 = 24 * 120
+        let r = play_film(w, Fps { num: 24_000, den: 1_001 }, frames, t.draw<u64>())
+        t.show("world", w)
+        t.show("report", r)
+        r.refused == 0 && r.resyncs == 0 && r.skips == 0 && r.broken == 0 && r.shortest == 15 && r.longest == 16 && r.pairs == 0
+            && r.shorter <= 1 && (r.longer - frames / 66).abs() <= 3
+    }
+}
+
+test "at any refresh rate a film uses only the two holds next to the exact one and stays in step with the sound" {
+    verify.property(.{ name: "film steady", trials: 1_000 }) { mut t =>
+        let period_ps = period_of(t.int_span(48, 500))
+        let w = draw_world(mut t, period_ps)
+        let fps = Fps { num: t.int_span(10, std.num.min(60, SECOND_PS / period_ps)) * 1_000, den: 1_000 + t.int_span(0, 1) }
+        let r = play_film(w, fps, 60 * fps.num / fps.den, t.draw<u64>())
+        // One vsync lasts this much media time.
+        let vsync_ps = heard_ps(w, 1_000 * period_ps) / 1_000
+        let exact_low = SECOND_PS * fps.den / fps.num / vsync_ps
+        t.show("world", w)
+        t.show("fps", fps)
+        t.show("report", r)
+        r.refused == 0 && r.resyncs == 0 && r.broken == 0 && r.shortest >= exact_low && r.longest <= exact_low + 1
+            && r.error_ps <= period_ps * 3 / 4 + 2 * MS_PS
+    }
+}
+
+test "ten hours without sound end after ten hours" {
+    let c = cadence(360_000, 24, 1, 120_000, 1)?
+    let screen = Display { index: 0, qpc_ns: 0, period_ps: 2_777_777_778 }
+    let clock = Clock { media_ns: 0, qpc_ns: 0, rate_permille: 1_000, running: 0 }
+    let next = smooth(start(c, screen, clock, 0, 0)?, screen, clock)?
+    let slots: i64 = 10 * 3_600 * 120
+    for _ in 0..slots {
+        next = smooth(next.pace, screen, clock)?
+    }
+    let exact_ns = slots * 3 * screen.period_ps / 1_000
+    assert (next.slot.media_ns - exact_ns).abs() <= 1
+}

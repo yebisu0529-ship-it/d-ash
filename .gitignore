@@ -1,0 +1,10 @@
+build/
+dist/
+third_party/
+pace/out/
+shell/target/
+**/.blood/
+*.obj
+*.pdb
+__pycache__/
+places.local

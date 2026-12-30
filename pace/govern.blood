@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+/// How hard playback may work. A zeroed one is new.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Governor {
+    priv full_since_ns: i64
+    priv stepped_ns: i64
+    /// 0 while patience is at its shortest.
+    priv patience_ns: i64
+    priv requested: u32
+    priv rung: u32
+    priv queue: u32
+    priv low_calls: u16
+    priv on_trial: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct Governed {
+    pub governor: Governor
+    pub level: u32
+    /// 2 halves the output rate.
+    pub hold_factor: u32
+}
+
+pub const LEVEL_MAX: u32 = 3
+
+priv const LOW_FILL: u32 = 150
+priv const HIGH_FILL: u32 = 700
+priv const LOW_CALLS: u16 = 3
+priv const PATIENCE_MIN_NS: i64 = 4_000_000_000
+priv const PATIENCE_MAX_NS: i64 = 60_000_000_000
+/// Without a step in either direction.
+priv const QUIET_NS: i64 = 60_000_000_000
+
+/// What the calls since the last step say about the queue of finished pictures.
+@derive(Copy, Eq)
+priv enum Queue {
+    Even
+    Draining { calls: u16 }
+    Full { since_ns: i64 }
+}
+
+/// How long the queue must stay full before a step up.
+@derive(Copy, Eq)
+priv enum Patience {
+    Shortest
+    /// After a step down.
+    Raised { ns: i64, stepped_ns: i64 }
+    /// After a step up. Only a quiet minute up there proves it right. Forgetting the patience in the
+    /// quiet minute before it would let a rung that always fails be tried every 8, 16, 32 and 60 s
+    /// for ever, because that minute ends just when the longest patience does.
+    OnTrial { ns: i64, stepped_ns: i64 }
+}
+
+/// Rung 0 is the requested level, then follow the lower levels down to 1, level 1 at half the
+/// output rate, and level 0.
+@derive(Copy, Eq)
+priv struct Ladder {
+    requested: u32
+    rung: u32
+    queue: Queue
+    patience: Patience
+}
+
+priv const NEW: u32 = 0
+priv const EVEN: u32 = 1
+priv const DRAINING: u32 = 2
+priv const FULL: u32 = 3
+
+priv fn last_rung(requested: u32) -> u32 {
+    if requested == 0 { 0 } else { requested + 1 }
+}
+
+priv fn Ladder.top(requested: u32) -> Ladder {
+    Ladder { requested, rung: 0, queue: .Even, patience: .Shortest }
+}
+
+priv fn Ladder.load(g: Governor) -> Ladder fails { Refused } {
+    let queue: Queue = match g.queue {
+        EVEN => .Even
+        DRAINING => .Draining { calls: g.low_calls }
+        FULL => .Full { since_ns: g.full_since_ns }
+        _ => fail .State
+    }
+    let patience: Patience = if g.patience_ns == 0 {
+        .Shortest
+    } else if g.on_trial == 0 {
+        .Raised { ns: g.patience_ns, stepped_ns: g.stepped_ns }
+    } else {
+        .OnTrial { ns: g.patience_ns, stepped_ns: g.stepped_ns }
+    }
+    let is_ours = g.requested <= LEVEL_MAX
+        && g.rung <= last_rung(g.requested)
+        && g.low_calls <= LOW_CALLS
+        && g.on_trial <= 1
+        && within(g.full_since_ns, FAR)
+        && within(g.stepped_ns, FAR)
+        && (g.patience_ns == 0 || g.patience_ns >= PATIENCE_MIN_NS && g.patience_ns <= PATIENCE_MAX_NS)
+    if !is_ours { fail .State }
+    Ladder { requested: g.requested, rung: g.rung, queue, patience }
+}
+
+/// Fields that the current state does not use are 0, so equal states are equal structs.
+priv fn Ladder.store(l: Ladder) -> Governor {
+    let (queue, low_calls, full_since_ns) = match l.queue {
+        .Even => (EVEN, 0u16, 0i64)
+        .Draining { calls } => (DRAINING, calls, 0i64)
+        .Full { since_ns } => (FULL, 0u16, since_ns)
+    }
+    let (patience_ns, stepped_ns, on_trial) = match l.patience {
+        .Shortest => (0i64, 0i64, 0u16)
+        .Raised { ns, stepped_ns } => (ns, stepped_ns, 0u16)
+        .OnTrial { ns, stepped_ns } => (ns, stepped_ns, 1u16)
+    }
+    Governor { full_since_ns, stepped_ns, patience_ns, requested: l.requested, rung: l.rung, queue, low_calls, on_trial }
+}
+
+priv fn Ladder.patience_ns(l: Ladder, now_ns: i64) -> i64 {
+    match l.patience {
+        .Shortest => PATIENCE_MIN_NS
+        .Raised { ns, stepped_ns } => if now_ns - stepped_ns >= QUIET_NS { PATIENCE_MIN_NS } else { ns }
+        .OnTrial { ns, .. } => ns
+    }
+}
+
+priv fn Ladder.forgive(l: Ladder, now_ns: i64) -> Ladder {
+    if l.patience is .OnTrial { stepped_ns, .. } && now_ns - stepped_ns >= QUIET_NS {
+        return Ladder { patience: .Shortest, ..l }
+    }
+    l
+}
+
+priv fn Ladder.drained(l: Ladder, now_ns: i64) -> Ladder {
+    let before = if l.queue is .Draining { calls } { calls } else { 0 }
+    let calls = std.num.min(before + 1, LOW_CALLS)
+    if calls < LOW_CALLS || l.rung == last_rung(l.requested) {
+        return Ladder { queue: .Draining { calls }, ..l }
+    }
+    let raised = std.num.min(2 * l.patience_ns(now_ns), PATIENCE_MAX_NS)
+    Ladder { rung: l.rung + 1, queue: .Even, patience: .Raised { ns: raised, stepped_ns: now_ns }, ..l }
+}
+
+priv fn Ladder.filled(l: Ladder, now_ns: i64) -> Ladder {
+    let since_ns = if l.queue is .Full { since_ns } { since_ns } else { now_ns }
+    if l.rung == 0 || now_ns - since_ns < l.patience_ns(now_ns) {
+        return Ladder { queue: .Full { since_ns }, ..l }
+    }
+    let patience: Patience = match l.patience {
+        .Shortest => .Shortest
+        .Raised { ns, .. } => .OnTrial { ns, stepped_ns: now_ns }
+        .OnTrial { ns, .. } => .OnTrial { ns, stepped_ns: now_ns }
+    }
+    Ladder { rung: l.rung - 1, queue: .Full { since_ns: now_ns }, patience, ..l }
+}
+
+/// More than 1000 is a full queue too: a player that has just shortened its queue still holds more
+/// pictures than it wants.
+pub fn govern(governor: Governor, now_ns: i64, fill_permille: u32, requested: u32) -> Governed fails { Refused } {
+    if !within(now_ns, FAR) || requested > LEVEL_MAX { fail .Argument }
+    let before = if governor.queue == NEW { Ladder.top(requested) } else { Ladder.load(governor)? }
+    let kept = if before.requested == requested { before.forgive(now_ns) } else { Ladder.top(requested) }
+    let after = if fill_permille < LOW_FILL {
+        kept.drained(now_ns)
+    } else if fill_permille > HIGH_FILL {
+        kept.filled(now_ns)
+    } else {
+        Ladder { queue: .Even, ..kept }
+    }
+    let (level, hold_factor) = after.work()
+    Governed { governor: after.store(), level, hold_factor }
+}
+
+priv fn Ladder.work(l: Ladder) -> (u32, u32) {
+    if l.rung < l.requested { return (l.requested - l.rung, 1) }
+    if l.rung == l.requested && l.requested > 0 { return (1, 2) }
+    (0, 1)
+}

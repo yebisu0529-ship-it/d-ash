@@ -1,0 +1,13 @@
+Everything that {NAME} {VERSION} is made of, except what comes from NVIDIA and Microsoft. This is the repository
+{HOME}
+with the sources of the libraries in the places where its scripts look for them:
+
+build/ffmpeg/sources/    FFmpeg, dav1d, libaribcaption, libxml2, zlib and nv-codec-headers, for the six DLLs av*.dll and
+                         sw*.dll. `python tools/ffmpeg/build.py` makes them, without any change to the sources;
+                         tools/ffmpeg/README.md says what it needs.
+build/downloads/         fribidi, for fribidi.dll, without any change. libass, freetype and harfbuzz, which are compiled into
+                         koma_core.dll, libass with small changes that tools/build_libass.py makes.
+                         `python tools/build_libass.py --everyone` compiles all four.
+
+To use a changed version of FFmpeg or FriBidi, put your DLLs into the place of these. To use a changed version of one of the
+others, change it in tools/build_libass.py and build {NAME} again: README.md says how.

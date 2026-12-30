@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+/// floor(a * b / d), through 128 bits.
+priv fn exact_mul_div(a: i64, b: i64, d: i64) -> i64 {
+    let product = std.u64.mul_wide(a.unsigned_abs(), b.to_u64())
+    let quotient: Option<(u64, u64)> = try std.u64.div_rem_wide(product, d.to_u64())
+    let .Some(whole) = quotient else { return std.i64.MIN }
+    if a >= 0 { return whole.0.to_i64() }
+    -whole.0.to_i64() - (if whole.1 == 0 { 0 } else { 1 })
+}
+
+test "media and real time convert to the exact floor, up to two days at every rate" {
+    verify.property(.{ name: "convert", trials: 20_000 }) { mut t =>
+        let span = t.int_span(-2 * DAY_PS, 2 * DAY_PS)
+        let rate = t.uint_span(RATE_MIN.to_u64(), RATE_MAX.to_u64()).to_i64()
+        media_in(span, rate) == exact_mul_div(span, rate, 1_000) && real_for(span, rate) == exact_mul_div(span, 1_000, rate)
+    }
+}
+
+test "a moment keeps its picoseconds over a million steps" {
+    let step_ps: i64 = 8_333_333_333
+    let m = Moment.from_ns(-5)
+    for _ in 0..1_000_000 {
+        m = m.plus(step_ps)
+    }
+    assert m.since(Moment.from_ns(-5)) == 1_000_000 * step_ps
+    assert m.ps >= 0 && m.ps < 1_000
+}

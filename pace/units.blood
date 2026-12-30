@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+/// Why a call was refused. Nothing was written.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// An argument is null or outside its range.
+    Argument
+    /// The state was never started, or this library did not write it.
+    State
+}
+
+/// Moments and vsync numbers are accepted this far from zero. 4e18 ns is 126 years, and the room
+/// left in 64 bits means that adding a day to a moment cannot overflow.
+pub const FAR: i64 = 4_000_000_000_000_000_000
+
+/// Two moments that are subtracted from each other lie at most this far apart. The difference then
+/// fits in picoseconds at every accepted rate.
+pub const DAY_NS: i64 = 86_400_000_000_000
+pub const DAY_PS: i64 = 86_400_000_000_000_000
+
+/// 2 kHz to 1 Hz.
+pub const PERIOD_MIN_PS: i64 = 500_000_000
+pub const PERIOD_MAX_PS: i64 = 1_000_000_000_000
+
+pub const RATE_MIN: u32 = 100
+pub const RATE_MAX: u32 = 16_000
+
+pub fn within(x: i64, limit: i64) -> bool {
+    x >= -limit && x <= limit
+}
+
+/// `a / b` to the nearest whole number, halves up.
+pub fn nearest(a: i64, b: i64) -> i64 {
+    (a + b / 2).div_floor(b)
+}
+
+/// A media time finer than a nanosecond, so that hours of steps do not add up rounding errors.
+@derive(Copy, Eq, Show)
+pub struct Moment {
+    pub ns: i64
+    /// 0 to 999.
+    pub ps: i64
+}
+
+pub fn Moment.from_ns(ns: i64) -> Moment {
+    Moment { ns, ps: 0 }
+}
+
+pub fn Moment.plus(m: Moment, ps: i64) -> Moment {
+    let sum = m.ps + ps
+    Moment { ns: m.ns + sum.div_floor(1_000), ps: sum.rem_floor(1_000) }
+}
+
+/// Picoseconds from `earlier` to `m`. Moments more than a day apart count as a day apart.
+pub fn Moment.since(m: Moment, earlier: Moment) -> i64 {
+    let ns = std.num.clamp(m.ns.saturating_sub(earlier.ns), -DAY_NS, DAY_NS)
+    ns * 1_000 + m.ps - earlier.ps
+}
+
+/// Media time that passes in `real_ps`. Multiplying the thousands and the rest separately keeps a
+/// day at the highest rate inside 64 bits.
+pub fn media_in(real_ps: i64, rate_permille: i64) -> i64 {
+    real_ps.div_floor(1_000) * rate_permille + real_ps.rem_floor(1_000) * rate_permille / 1_000
+}
+
+/// Real time in which `media_ps` passes.
+pub fn real_for(media_ps: i64, rate_permille: i64) -> i64 {
+    media_ps.div_floor(rate_permille) * 1_000 + media_ps.rem_floor(rate_permille) * 1_000 / rate_permille
+}

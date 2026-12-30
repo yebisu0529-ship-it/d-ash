@@ -1,0 +1,21 @@
+{NAME} uses these technologies of NVIDIA: DLSS 5, RTX Video Super Resolution, frame generation, optical flow, and the
+video decoders and encoders of NVIDIA's graphics cards.
+
+NVIDIA neither sponsors nor endorses {NAME}. NVIDIA, GeForce, RTX and DLSS are trademarks of NVIDIA Corporation.
+
+NVIDIA's libraries for DLSS 5, super resolution and frame generation are NOT in this package. {NAME} loads them from
+NVIDIA, that is from its servers and from what it publishes on GitHub, after you have agreed to its terms, which apply
+to them:
+
+{TERMS}
+
+They also need Microsoft's Visual C++ runtime, which many PCs have. {NAME} says when it is missing, and links to
+Microsoft's installer.
+
+koma_core.dll and koma_export.exe contain the small part of the NGX SDK that finds and starts the library for DLSS 5
+(nvsdk_ngx_s.lib, Copyright NVIDIA CORPORATION). That part is not under the GPL but under the NVIDIA RTX SDKs License,
+whose text is in NVIDIA-RTX-SDKs.txt; you may use and pass it on only as a part of this program and under those terms.
+NVIDIA's headers for the Video Effects SDK and for optical flow were used under these licences:
+
+
+NVIDIA Video Effects SDK, headers

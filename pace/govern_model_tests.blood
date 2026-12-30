@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+// The governor, explored exhaustively with pkg/verify. The model calls the real `govern`. A witness
+// beside it reads only the level and hold factor that a caller sees, and keeps its own count of
+// what the contract promises.
+//
+// Time is a tick of one second that may pass between any two calls. All limits of the governor are
+// multiples of 4 s, and it and the witness compare at most three ages with them, so ticks of a
+// quarter of that reach every order of events that continuous time can. The test "only time
+// differences count, and all ages above a minute are alike" is what allows ages to stop at 60 s here.
+namespace pace
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Watched {
+    // The governor at time 0, with ages in seconds.
+    rung: u32
+    queue: u32
+    low_calls: u16
+    on_trial: u16
+    full_s: i8
+    patience_s: i8
+    stepped_s: i8
+    // What the caller asked for and got.
+    requested: u32
+    level: u32
+    hold_factor: u32
+    // The witness.
+    lows: u8
+    /// How long the queue has been full since the last step, or -1.
+    fulls_s: i8
+    /// The patience without the relief of a quiet minute.
+    owed_s: i8
+    /// Time left until a step up is allowed again.
+    wait_s: i8
+    /// Time since the last step in either direction, and whether that was one up.
+    quiet_s: i8
+    rose: bool
+    /// Time since the last step up. Only counted while the top always fails, and only from the
+    /// moment when patience has reached its end; -1 before that.
+    since_try_s: i8
+    breach: Breach
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Breach {
+    None
+    OffTheLadder
+    MoreThanOneRung
+    DownWithoutThreeLows
+    StayedOnOverloadedRung
+    TriedTwiceInAMinute
+    UpWithinTheWait
+    UpWithoutFullQueue
+    StayedThoughFull
+    RequestNotAtTop
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    Tick
+    Call { fill: u32 }
+    Request { level: u32 }
+}
+
+/// Planted mistakes that the witness must notice.
+@derive(Copy, Eq)
+priv enum Fault {
+    None
+    PatienceNotRaised
+    PatienceForgottenBeforeTheTry
+    TwoLowsAreEnough
+    ThirdLowIsLost
+    TwoRungsAtOnce
+    FullRunForgotten
+    RequestKeepsRung
+}
+
+/// What can happen from now on.
+@derive(Copy, Eq)
+priv enum Load {
+    Anything
+    /// The requested level always fails, within a minute. The rungs below show any reading, but
+    /// never three low ones in a row, and the request stays. The witness watches only how often that
+    /// level is tried: every other promise is proved under `Anything`, which includes all of this.
+    TopAlwaysFails
+    /// There is only this one reading. The witness is silent then, so that a planted mistake runs on
+    /// and shows where it leads.
+    Lasting { fill: u32 }
+}
+
+priv struct GovernorModel {
+    fault: Fault
+    load: Load
+    starts: Vec<Watched>
+}
+
+priv fn fresh(load: Load, fault: Fault) -> GovernorModel fails { Refused } {
+    let starts: Vec<Watched> = []
+    for requested in 0u32..=LEVEL_MAX {
+        let first = govern(shift_for(0).governor, 0, FINE, requested)?
+        starts.push(Watched {
+            rung: 0,
+            queue: first.governor.queue,
+            low_calls: 0,
+            on_trial: 0,
+            full_s: 0,
+            patience_s: 0,
+            stepped_s: 0,
+            requested,
+            level: first.level,
+            hold_factor: first.hold_factor,
+            lows: 0,
+            fulls_s: -1,
+            owed_s: 4,
+            wait_s: 0,
+            quiet_s: 0,
+            rose: false,
+            since_try_s: -1,
+            breach: .None,
+        })
+    }
+    GovernorModel { fault, load, starts }
+}
+
+/// The place of a level and hold factor in the contract's list, best first.
+priv fn place(requested: u32, level: u32, hold_factor: u32) -> Option<u32> {
+    if level >= 1 && level <= requested && hold_factor == 1 { return .Some(requested - level) }
+    if level == 1 && requested >= 1 && hold_factor == 2 { return .Some(requested) }
+    if level == 0 && hold_factor == 1 { return .Some(if requested == 0 { 0 } else { requested + 1 }) }
+    .None
+}
+
+priv fn is_top(s: Watched) -> bool {
+    s.level == s.requested && s.hold_factor == 1
+}
+
+priv fn is_bottom(s: Watched) -> bool {
+    s.level == 0
+}
+
+priv fn call(m: GovernorModel, s: Watched, fill: u32, requested: u32) -> Watched {
+    let before = Governor {
+        full_since_ns: -s.full_s.to_i64() * SEC,
+        stepped_ns: -s.stepped_s.to_i64() * SEC,
+        patience_ns: s.patience_s.to_i64() * SEC,
+        requested: s.requested,
+        rung: s.rung,
+        queue: s.queue,
+        low_calls: s.low_calls,
+        on_trial: s.on_trial,
+    }
+    let .Ok(after) = try spoiled(before, fill, requested, m.fault) else { return Watched { breach: .OffTheLadder, ..s } }
+    let g = after.governor
+    let seen = Watched {
+        rung: g.rung,
+        queue: g.queue,
+        low_calls: g.low_calls,
+        on_trial: g.on_trial,
+        full_s: (-g.full_since_ns / SEC).to_i8(),
+        patience_s: (g.patience_ns / SEC).to_i8(),
+        stepped_s: (-g.stepped_ns / SEC).to_i8(),
+        requested,
+        level: after.level,
+        hold_factor: after.hold_factor,
+        ..s
+    }
+    judged(m.load, s, seen, fill)
+}
+
+/// The real `govern`, with a planted mistake or none.
+priv fn spoiled(before: Governor, fill: u32, requested: u32, fault: Fault) -> Governed fails { Refused } {
+    let given = before
+    if fault == .TwoLowsAreEnough && before.low_calls == 1 { given.low_calls = 2 }
+    if fault == .ThirdLowIsLost && before.low_calls == 2 { given.low_calls = 1 }
+    if fault == .RequestKeepsRung && requested != before.requested && before.rung <= last_rung(requested) { given.requested = requested }
+    if fault == .PatienceForgottenBeforeTheTry && before.stepped_ns <= -60 * SEC { given.patience_ns = 0 }
+    let after = govern(given, 0, fill, requested)?
+    let stepped_down = requested == before.requested && after.governor.rung > before.rung
+    if fault == .PatienceNotRaised && stepped_down {
+        after.governor.patience_ns = 0
+        after.governor.stepped_ns = 0
+    }
+    if fault == .TwoRungsAtOnce && stepped_down && after.governor.rung < last_rung(requested) {
+        after = govern(Governor { rung: after.governor.rung + 1, ..after.governor }, 0, FINE, requested)?
+    }
+    if fault == .FullRunForgotten { after.governor.full_since_ns = 0 }
+    after
+}
+
+/// Compares what the caller sees after a call with what the contract promises.
+priv fn judged(load: Load, s: Watched, seen: Watched, fill: u32) -> Watched {
+    let .Some(from) = place(s.requested, s.level, s.hold_factor) else { return Watched { breach: .OffTheLadder, ..seen } }
+    let .Some(to) = place(seen.requested, seen.level, seen.hold_factor) else { return Watched { breach: .OffTheLadder, ..seen } }
+    let is_low = fill < 150
+    let is_full = fill > 700
+    if seen.requested != s.requested {
+        return Watched {
+            lows: if is_low { 1 } else { 0 },
+            fulls_s: if is_full { 0 } else { -1 },
+            owed_s: 4,
+            wait_s: 0,
+            quiet_s: 0,
+            rose: false,
+            breach: if to == 0 { .None } else { .RequestNotAtTop },
+            ..seen
+        }
+    }
+    let is_quiet = s.quiet_s == 60
+    let owed_s: i8 = if is_quiet && s.rose { 4 } else { s.owed_s }
+    let patience_s: i8 = if is_quiet { 4 } else { owed_s }
+    let lows: u8 = if is_low { std.num.min(s.lows + 1, 3) } else { 0 }
+    let fulls_s: i8 = if is_full { std.num.max(s.fulls_s, 0) } else { -1 }
+    if to > from {
+        let raised_s: i8 = std.num.min(patience_s * 2, 60)
+        let is_first_cap = load == .TopAlwaysFails && raised_s == 60 && s.since_try_s < 0
+        return Watched {
+            lows: 0,
+            fulls_s: -1,
+            owed_s: raised_s,
+            wait_s: raised_s,
+            quiet_s: 0,
+            rose: false,
+            since_try_s: if is_first_cap { s.quiet_s } else { s.since_try_s },
+            breach: if lows < 3 { .DownWithoutThreeLows } else if to - from > 1 { .MoreThanOneRung } else { .None },
+            ..seen
+        }
+    }
+    if to < from {
+        let breach: Breach = if s.since_try_s >= 0 && s.since_try_s < 60 {
+            .TriedTwiceInAMinute
+        } else if s.wait_s > 0 {
+            .UpWithinTheWait
+        } else if fulls_s < patience_s {
+            .UpWithoutFullQueue
+        } else if from - to > 1 {
+            .MoreThanOneRung
+        } else {
+            .None
+        }
+        return Watched {
+            lows: 0,
+            fulls_s: 0,
+            owed_s,
+            quiet_s: 0,
+            rose: true,
+            since_try_s: if s.since_try_s < 0 { -1 } else { 0 },
+            breach,
+            ..seen
+        }
+    }
+    let breach: Breach = if lows == 3 && !is_bottom(seen) {
+        .StayedOnOverloadedRung
+    } else if fulls_s >= patience_s && to > 0 {
+        .StayedThoughFull
+    } else {
+        .None
+    }
+    Watched { lows, fulls_s, owed_s, breach, ..seen }
+}
+
+/// One second later. An age of a minute stays a minute, and -1 is no age.
+priv fn older(age_s: i8) -> i8 {
+    if age_s < 0 { -1 } else { std.num.min(age_s + 1, 60) }
+}
+
+priv fn tick(s: Watched) -> Watched {
+    Watched {
+        full_s: if s.queue == FULL { older(s.full_s) } else { 0 },
+        stepped_s: if s.patience_s == 0 { 0 } else { older(s.stepped_s) },
+        fulls_s: older(s.fulls_s),
+        wait_s: std.num.max(s.wait_s - 1, 0),
+        quiet_s: older(s.quiet_s),
+        since_try_s: older(s.since_try_s),
+        ..s
+    }
+}
+
+impl verify.Named<Act> for GovernorModel {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Tick => "tick"
+            .Call { fill } => "call $fill"
+            .Request { level } => "request $level"
+        }
+    }
+}
+
+impl verify.Model<Watched, Act> for GovernorModel {
+    fn init(m: Self, mut out: Vec<Watched>) {
+        for s in m.starts {
+            out.push(s)
+        }
+    }
+    fn actions(m: Self, s: Watched, mut out: Vec<Act>) {
+        match m.load {
+            .Lasting { fill } => {
+                out.push(.Tick)
+                out.push(.Call { fill })
+            }
+            .TopAlwaysFails => {
+                if !is_top(s) || s.quiet_s < 59 { out.push(.Tick) }
+                if is_top(s) || s.lows < 2 { out.push(.Call { fill: LOW }) }
+                if !is_top(s) {
+                    out.push(.Call { fill: FINE })
+                    out.push(.Call { fill: HIGH })
+                }
+            }
+            .Anything => {
+                out.push(.Tick)
+                for fill in [LOW, FINE, HIGH] {
+                    out.push(.Call { fill })
+                }
+                for level in 0u32..=LEVEL_MAX {
+                    if level != s.requested { out.push(.Request { level }) }
+                }
+            }
+        }
+    }
+    fn step(m: Self, s: Watched, a: Act) -> Option<Watched> {
+        match a {
+            .Tick => .Some(tick(s))
+            .Call { fill } => .Some(call(m, s, fill, s.requested))
+            .Request { level } => .Some(call(m, s, FINE, level))
+        }
+    }
+    fn check(m: Self, s: Watched, mut broken: Vec<verify.FailureId>) {
+        let counts = match m.load {
+            .Anything => s.breach != .None
+            .TopAlwaysFails => s.breach == .TriedTwiceInAMinute
+            .Lasting { .. } => false
+        }
+        if counts { broken.push(verify.FailureId.invariant("witness", .Custom("${s.breach}"))) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Goal { Top, Bottom }
+
+@derive(Copy, Eq)
+priv enum Law { CallsKeepComing, TimePasses }
+
+impl verify.Temporal<Watched, Act, Goal, Law> for GovernorModel {
+    fn holds(_m: Self, p: Goal, s: Watched) -> bool {
+        match p {
+            .Top => is_top(s)
+            .Bottom => is_bottom(s)
+        }
+    }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Tick => .Some(.TimePasses)
+            .Call { .. } => .Some(.CallsKeepComing)
+            .Request { .. } => .None
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 {
+        match law {
+            .CallsKeepComing => 0
+            .TimePasses => 1
+        }
+    }
+}
+
+test "in every reachable state the governor takes exactly the steps of the contract, one rung at a time and never sooner than the patience allows" {
+    let spec = verify.spec<GovernorModel, Watched, Act>(fresh(.Anything, .None)?)
+    let reached = spec.explore(.{ name: "governor", deadlock: true })
+    assert reached.states_len() > 50_000
+}
+
+test "once patience has reached its end, a requested level that always fails is never tried twice within a minute" {
+    let spec = verify.spec<GovernorModel, Watched, Act>(fresh(.TopAlwaysFails, .None)?)
+    let reached = spec.explore(.{ name: "failing top", deadlock: true })
+    let tries: u64 = 0
+    for i in 0..reached.states_len() {
+        if reached.get_cloned(i) is .Some(s) && is_top(s) && s.since_try_s == 0 { tries += 1 }
+    }
+    assert tries >= LEVEL_MAX.to_u64()
+}
+
+/// Every state the governor can be in, from now on with nothing but readings of `fill`.
+priv fn from_everywhere(fill: u32) -> GovernorModel fails { Refused } {
+    let reached = verify.spec<GovernorModel, Watched, Act>(fresh(.Anything, .None)?).try_explore(.{ name: "everywhere" }).space
+    let starts: Vec<Watched> = []
+    for i in 0..reached.states_len() {
+        if reached.get_cloned(i) is .Some(s) { starts.push(s) }
+    }
+    GovernorModel { fault: .None, load: .Lasting { fill }, starts }
+}
+
+priv fn reaches(goal: Goal, move m: GovernorModel) -> verify.Proof<Act> {
+    let spec = verify.spec<GovernorModel, Watched, Act>(move m)
+    let space = spec.try_explore(.{ name: "from everywhere" }).space
+    let goals: Vec<verify.Property<Goal>> = [.Eventually { pred: goal }]
+    let laws: Vec<verify.Fairness<Law>> = [.Weak { law: .CallsKeepComing }, .Weak { law: .TimePasses }]
+    spec.try_liveness_of(space, goals, laws, .{ name: "goal" })
+}
+
+test "from every reachable state an overload that lasts empties the ladder rung by rung to level 0" {
+    reaches(.Bottom, move from_everywhere(LOW)?).assert_proved()
+}
+
+test "from every reachable state a queue that stays full leads back to the requested level" {
+    reaches(.Top, move from_everywhere(HIGH)?).assert_proved()
+}
+
+test "the model notices each planted mistake" {
+    let caught: Vec<verify.BreakVerdict> = []
+    for (load, fault, name, breach) in [
+        (Load.Anything, Fault.PatienceNotRaised, "patience not raised", Breach.UpWithinTheWait),
+        (.TopAlwaysFails, .PatienceForgottenBeforeTheTry, "patience forgotten before the try", .TriedTwiceInAMinute),
+        (.Anything, .TwoLowsAreEnough, "two lows are enough", .DownWithoutThreeLows),
+        (.Anything, .ThirdLowIsLost, "third low is lost", .StayedOnOverloadedRung),
+        (.Anything, .TwoRungsAtOnce, "two rungs at once", .MoreThanOneRung),
+        (.Anything, .FullRunForgotten, "full run forgotten", .StayedThoughFull),
+        (.Anything, .RequestKeepsRung, "request keeps rung", .RequestNotAtTop),
+    ] {
+        let proof = verify.spec<GovernorModel, Watched, Act>(fresh(load, fault)?).try_explore(.{ name: "planted" }).verdict
+        caught.push(verify.breaks(name, proof, kind: .Some(.Custom("$breach"))))
+    }
+    verify.assert_all_break(caught)
+}
+
+/// One rung below the request, from now on with nothing but readings of `fill`.
+priv fn from_one_down(fill: u32, fault: Fault) -> GovernorModel fails { Refused } {
+    let sound = fresh(.Anything, .None)?
+    let starts: Vec<Watched> = []
+    for s in sound.starts {
+        let down = s
+        for _ in 0u32..3 {
+            down = call(sound, down, LOW, down.requested)
+        }
+        starts.push(down)
+    }
+    GovernorModel { fault, load: .Lasting { fill }, starts }
+}
+
+test "the model notices a governor that never leaves an overloaded rung" {
+    let proof = reaches(.Bottom, move from_one_down(LOW, .ThirdLowIsLost)?)
+    verify.breaks("third low is lost", proof, kind: .Some(.Liveness)).assert_caught()
+}
+
+test "the model notices a governor that never climbs back" {
+    let proof = reaches(.Top, move from_one_down(HIGH, .FullRunForgotten)?)
+    verify.breaks("full run forgotten", proof, kind: .Some(.Liveness)).assert_caught()
+}

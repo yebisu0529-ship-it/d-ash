@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+/// A monitor and a sound clock. The sound runs `drift_ppm` fast, and every reading of its clock is
+/// off by up to `jitter_ns`.
+@derive(Copy, Show)
+priv struct World {
+    period_ps: i64
+    drift_ppm: i64
+    jitter_ns: i64
+    /// 0: each reading has its own error. Otherwise the errors rise like a saw tooth, over and over,
+    /// this many readings long. Sound devices that report whole buffers do this.
+    tooth: i64
+    /// Slots are planned this many vsyncs before they are due.
+    ahead: i64
+    running: u32
+}
+
+priv const MS_PS: i64 = 1_000_000_000
+priv const SECOND_PS: i64 = 1_000 * MS_PS
+/// Long after the PC started and an hour into the file, so that no test runs near zero.
+priv const EPOCH_NS: i64 = 5_000_000_000_000_000
+priv const EPOCH_VSYNC: i64 = 1_800_000_000
+priv const EPOCH_MEDIA_NS: i64 = 3_600_000_000_000
+
+priv const QUIET: World = World { period_ps: 2_777_777_778, drift_ppm: 0, jitter_ns: 0, tooth: 0, ahead: 12, running: 1 }
+
+priv fn time_ps(w: World, vsync: i64) -> i64 {
+    (vsync - EPOCH_VSYNC) * w.period_ps
+}
+
+/// The media time that is really audible `time_ps` after the epoch, counted from the epoch.
+priv fn heard_ps(w: World, time_ps: i64) -> i64 {
+    time_ps + time_ps / 1_000_000 * w.drift_ppm
+}
+
+priv fn screen_at(w: World, time_ps: i64) -> Display {
+    let vsyncs = time_ps.div_floor(w.period_ps)
+    Display { index: EPOCH_VSYNC + vsyncs, qpc_ns: EPOCH_NS + vsyncs * w.period_ps / 1_000, period_ps: w.period_ps }
+}
+
+priv fn sound_at(w: World, time_ps: i64, reading: i64, mut noise: Noise) -> Clock {
+    let off_ns = if w.tooth == 0 { spread(mut noise, w.jitter_ns) } else { reading % w.tooth * 2 * w.jitter_ns / w.tooth - w.jitter_ns }
+    Clock {
+        media_ns: EPOCH_MEDIA_NS + heard_ps(w, time_ps) / 1_000 + off_ns,
+        qpc_ns: EPOCH_NS + time_ps / 1_000,
+        rate_permille: 1_000,
+        running: w.running,
+    }
+}
+
+/// SplitMix64, so that one drawn seed stands for all readings of a film.
+@derive(Copy)
+priv struct Noise { state: u64 }
+
+@overflow(wrap)
+priv fn bits(mut n: Noise) -> u64 {
+    n.state += 0x9e37_79b9_7f4a_7c15
+    let a = (n.state ^ (n.state >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}
+
+priv fn spread(mut n: Noise, limit: i64) -> i64 {
+    (bits(mut n) % (2 * limit + 1).to_u64()).to_i64() - limit
+}
+
+priv const LEAD: u32 = 6
+
+/// Late enough that the lead does not delay the first slot.
+priv fn first_media_ns(w: World) -> i64 {
+    EPOCH_MEDIA_NS + (LEAD.to_i64() + 2) * w.period_ps / 1_000
+}
+
+/// Source frames per second as a fraction.
+@derive(Copy, Show)
+priv struct Fps { num: i64, den: i64 }
+
+priv fn pts_of(f: Fps, frame: i64) -> i64 {
+    EPOCH_MEDIA_NS + frame * 1_000_000_000 * f.den / f.num
+}
+
+priv const JITTER_NS: i64 = 3_000_000
+
+priv fn period_of(hz: i64) -> i64 {
+    SECOND_PS / hz
+}

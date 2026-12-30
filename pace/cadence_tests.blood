@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+test "cadence gives the examples of the contract" {
+    assert cadence(360_000, 24, 1, 120_000, 1)? == Cadence { smooth: 1, hold: 3, out_mhz: 120_000, reserved: 0 }
+    assert cadence(120_000, 24, 1, 120_000, 1)? == Cadence { smooth: 1, hold: 1, out_mhz: 120_000, reserved: 0 }
+    assert cadence(60_000, 24, 1, 120_000, 1)? == Cadence { smooth: 1, hold: 1, out_mhz: 60_000, reserved: 0 }
+    assert cadence(144_000, 24, 1, 120_000, 1)? == Cadence { smooth: 1, hold: 2, out_mhz: 72_000, reserved: 0 }
+    assert cadence(360_000, 120_000, 1_001, 120_000, 1)? == Cadence { smooth: 0, hold: 0, out_mhz: 119_880, reserved: 0 }
+}
+
+test "a monitor that is a little off its nominal rate keeps its hold" {
+    assert cadence(359_980, 24_000, 1_001, 120_000, 1)?.hold == 3
+    assert cadence(360_020, 24_000, 1_001, 120_000, 1)?.hold == 3
+    assert cadence(360_360, 24_000, 1_001, 120_000, 1)?.hold == 3
+    assert cadence(360_361, 24_000, 1_001, 120_000, 1)?.hold == 4
+}
+
+test "1.5 times the source rate is still worth it, a little less is not" {
+    assert cadence(75_000, 50, 1, 120_000, 1)?.smooth == 1
+    assert cadence(74_999, 50, 1, 120_000, 1)? == Cadence { smooth: 0, hold: 0, out_mhz: 50_000, reserved: 0 }
+}
+
+test "without smooth playback only the source rate counts" {
+    assert cadence(0, 24_000, 1_001, 0, 0)? == Cadence { smooth: 0, hold: 0, out_mhz: 23_976, reserved: 0 }
+    assert cadence(360_000, 90_000, 1, 120_000, 0)?.out_mhz == 90_000_000
+}
+
+test "hold is the smallest that respects the limit, and only pays above 1.5 times the source" {
+    verify.property(.{ name: "cadence", trials: 20_000 }) { mut t =>
+        let refresh = t.uint_span(REFRESH_MIN_MHZ.to_u64(), REFRESH_MAX_MHZ.to_u64())
+        let max_out = t.uint_span(MAX_OUT_MIN_MHZ.to_u64(), 400_000)
+        let den = t.uint_span(1, 1_001)
+        let num = den * t.uint_span(1, 130)
+        let .Ok(c) = try cadence(refresh.to_u32(), num.to_u32(), den.to_u32(), max_out.to_u32(), 1) else { return false }
+        let hold: u64 = 1
+        while refresh * 1_000 > hold * max_out * 1_001 { hold += 1 }
+        let pays = 2 * refresh * den >= 3_000 * num * hold
+        if pays {
+            c.smooth == 1 && c.hold == hold && c.out_mhz.to_u64() == (refresh + hold / 2) / hold
+        } else {
+            c == Cadence { smooth: 0, hold: 0, out_mhz: ((num * 1_000 + den / 2) / den).to_u32(), reserved: 0 }
+        }
+    }
+}
+
+test "cadence refuses input outside its ranges" {
+    assert (try cadence(360_000, 0, 1, 120_000, 1)) is .Err(.Argument)
+    assert (try cadence(360_000, 24, 0, 120_000, 0)) is .Err(.Argument)
+    assert (try cadence(360_000, std.u32.MAX, 1, 120_000, 0)) is .Err(.Argument)
+    assert (try cadence(360_000, 1, 10_000, 120_000, 0)) is .Err(.Argument)
+    assert (try cadence(0, 24, 1, 120_000, 1)) is .Err(.Argument)
+    assert (try cadence(2_000_001, 24, 1, 120_000, 1)) is .Err(.Argument)
+    assert (try cadence(360_000, 24, 1, 0, 1)) is .Err(.Argument)
+}

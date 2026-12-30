@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+/// One observed monitor refresh, and the time from one to the next.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Display {
+    pub index: i64
+    pub qpc_ns: i64
+    pub period_ps: i64
+}
+
+/// `media_ns` is audible, or due, at `qpc_ns`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Clock {
+    pub media_ns: i64
+    pub qpc_ns: i64
+    /// Media time per real time, 1000 is normal speed.
+    pub rate_permille: u32
+    /// 0: no usable sound clock. Then only the rate counts, and `qpc_ns` in `start`.
+    pub running: u32
+}
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Slot {
+    pub vsync: i64
+    pub media_ns: i64
+    /// Vsyncs after the previous slot: at least 1, or 0 for a frame that is skipped.
+    pub gap: u32
+    pub flags: u32
+}
+
+pub const RESYNC: u32 = 1
+pub const SKIP: u32 = 2
+
+/// The plan is a line: at `vsync` it has reached the media time `media_ns` and `media_ps`, and it
+/// goes on at the display's own speed. The sound clock only bends it a little with every slot,
+/// so the jitter of single readings never reaches the screen.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Pace {
+    /// Vsync of the last slot. Before the first slot, the vsync that slot is due at.
+    priv vsync: i64
+    priv media_ns: i64
+    priv media_ps: u32
+    priv hold: u32
+    priv phase: u32
+    /// Vsyncs that a source frame usually gets.
+    priv usual: u32
+}
+
+/// Started, and the first slot is still to come.
+priv const ANCHORED: u32 = 1
+priv const ROLLING: u32 = 2
+
+@derive(Copy, Eq, Show)
+pub struct Planned {
+    pub pace: Pace
+    pub slot: Slot
+}
+
+pub const HOLD_MAX: u32 = 10_000
+pub const LEAD_MAX: u32 = 10_000
+pub const SLIP_MAX: i64 = 1_000_000_000
+
+/// 24 fps on 60 Hz is 2.5 vsyncs a frame, where a difference of one nanosecond between two durations
+/// would turn the usual hold from 3 to 2 and break the steady 3 2 3 2. So the last one stays until
+/// the exact value is clearly closer to another.
+priv const USUAL_KEPT_PERMILLE: i64 = 600
+/// Longer holds are not remembered, so that this many of the longest vsyncs still fit in 64 bits.
+priv const USUAL_MAX: u32 = 1_000_000
+
+/// Farther off than this, the plan jumps to the sound clock.
+pub const RESYNC_PS: i64 = 80_000_000_000
+
+/// An error fades with this time constant. With one second, +-3 ms of jitter now and then still
+/// caused a needless 14 and 16 at 360 Hz. With four, a clock that drifts by 200 ppm would stay
+/// 0.8 ms ahead.
+priv const SETTLE_US: i64 = 2_000_000
+
+priv fn Display.is_valid(d: Display) -> bool {
+    within(d.index, FAR) && within(d.qpc_ns, FAR) && d.period_ps >= PERIOD_MIN_PS && d.period_ps <= PERIOD_MAX_PS
+}
+
+/// The two times of a clock that does not run are not read, so they may hold anything.
+priv fn Clock.is_valid(c: Clock) -> bool {
+    c.rate_permille >= RATE_MIN
+        && c.rate_permille <= RATE_MAX
+        && (!c.is_running() || within(c.media_ns, FAR) && within(c.qpc_ns, FAR))
+}
+
+priv fn Clock.is_running(c: Clock) -> bool {
+    c.running != 0
+}
+
+priv fn Pace.is_started(p: Pace) -> bool {
+    (p.phase == ANCHORED || p.phase == ROLLING)
+        && within(p.vsync, FAR)
+        && within(p.media_ns, FAR)
+        && p.media_ps < 1_000
+        && p.hold <= HOLD_MAX
+        && p.usual <= USUAL_MAX
+}
+
+priv fn Pace.media(p: Pace) -> Moment {
+    Moment { ns: p.media_ns, ps: p.media_ps.to_i64() }
+}
+
+/// The media time the sound clock will have at `vsync`.
+priv fn Clock.at(c: Clock, display: Display, vsync: i64) -> Moment fails { Refused } {
+    let vsyncs = vsync - display.index
+    let since_reading_ns = display.qpc_ns - c.qpc_ns
+    if !within(vsyncs, DAY_PS / display.period_ps) || !within(since_reading_ns, DAY_NS) { fail .Argument }
+    let real_ps = vsyncs * display.period_ps + since_reading_ns * 1_000
+    Moment.from_ns(c.media_ns).plus(media_in(real_ps, c.rate_permille.to_i64()))
+}
+
+/// What the sound clock says about a plan that shows `planned` at `vsync`.
+@derive(Copy)
+priv enum Verdict {
+    /// No sound clock: the display alone sets the speed.
+    Free
+    Near { error_ps: i64 }
+    Far { reading: Moment }
+}
+
+priv fn compare(display: Display, clock: Clock, vsync: i64, planned: Moment) -> Verdict fails { Refused } {
+    if !clock.is_running() { return .Free }
+    let reading = clock.at(display, vsync)?
+    let error_ps = reading.since(planned)
+    if within(error_ps, RESYNC_PS) { .Near { error_ps } } else { .Far { reading } }
+}
+
+/// The part of an error that one slot of `real_ps` takes back. The limit stays 1 ns below 0.5 % of
+/// the slot because the caller sees steps rounded to whole nanoseconds.
+priv fn correction(error_ps: i64, real_ps: i64, nominal_ps: i64) -> i64 {
+    let limit = std.num.max(nominal_ps / 200 - 1_000, 0)
+    let real_us = std.num.min(real_ps / 1_000_000, SETTLE_US)
+    std.num.clamp(error_ps * real_us / SETTLE_US, -limit, limit)
+}
+
+priv fn Pace.reach(p: Pace, vsync: i64, media: Moment, phase: u32) -> Pace fails { Refused } {
+    if !within(vsync, FAR) || !within(media.ns, FAR) { fail .Argument }
+    Pace { vsync, media_ns: media.ns, media_ps: media.ps.to_u32(), phase, ..p }
+}
+
+/// Anchors a plan. Its first slot shows `first_media_ns`.
+pub fn start(cadence: Cadence, display: Display, clock: Clock, first_media_ns: i64, lead_vsyncs: u32) -> Pace fails { Refused } {
+    if (cadence.smooth != 0) != (cadence.hold != 0) || cadence.hold > HOLD_MAX { fail .Argument }
+    if !display.is_valid() || !clock.is_valid() || !within(clock.qpc_ns, FAR) { fail .Argument }
+    if !within(first_media_ns, FAR) || lead_vsyncs > LEAD_MAX { fail .Argument }
+    let now_ns = clock.qpc_ns - display.qpc_ns
+    if !within(now_ns, DAY_NS) { fail .Argument }
+    let now_ps = now_ns * 1_000
+    let earliest = now_ps.div_floor(display.period_ps) + 1 + lead_vsyncs.to_i64()
+    let ahead = if clock.is_running() {
+        let wait_ns = first_media_ns - clock.media_ns
+        if !within(wait_ns, DAY_NS) { fail .Argument }
+        let due_ps = now_ps + real_for(wait_ns * 1_000, clock.rate_permille.to_i64())
+        std.num.max(nearest(due_ps, display.period_ps), earliest)
+    } else {
+        earliest
+    }
+    let fresh = Pace { vsync: 0, media_ns: 0, media_ps: 0, hold: cadence.hold, phase: 0, usual: 0 }
+    fresh.reach(display.index + ahead, Moment.from_ns(first_media_ns), ANCHORED)?
+}
+
+/// The next slot at a fixed output rate.
+pub fn smooth(pace: Pace, display: Display, clock: Clock) -> Planned fails { Refused } {
+    if !pace.is_started() || pace.hold == 0 { fail .State }
+    if !display.is_valid() || !clock.is_valid() { fail .Argument }
+    let advance = if pace.phase == ANCHORED { 0 } else { pace.hold.to_i64() }
+    let vsync = pace.vsync + advance
+    let real_ps = advance * display.period_ps
+    let nominal_ps = media_in(real_ps, clock.rate_permille.to_i64())
+    let planned = pace.media().plus(nominal_ps)
+    let (media, flags) = match compare(display, clock, vsync, planned)? {
+        .Free => (planned, 0u32)
+        .Near { error_ps } => (planned.plus(correction(error_ps, real_ps, nominal_ps)), 0u32)
+        .Far { reading } => (reading, RESYNC)
+    }
+    Planned {
+        pace: pace.reach(vsync, media, ROLLING)?,
+        slot: Slot { vsync, media_ns: media.ns, gap: pace.hold, flags },
+    }
+}
+
+priv fn usual_hold(last: i64, frame_ps: i64, period_ps: i64) -> i64 {
+    if within(frame_ps - last * period_ps, period_ps / 1_000 * USUAL_KEPT_PERMILLE) { last } else { nearest(frame_ps, period_ps) }
+}
+
+/// The slot of the next source frame. A `duration_ns` of 0 means unknown.
+pub fn film(pace: Pace, display: Display, clock: Clock, pts_ns: i64, duration_ns: i64) -> Planned fails { Refused } {
+    if !pace.is_started() { fail .State }
+    if !display.is_valid() || !clock.is_valid() { fail .Argument }
+    if !within(pts_ns, FAR) || duration_ns < 0 || duration_ns > DAY_NS { fail .Argument }
+    let (line, error_ps, resync) = match compare(display, clock, pace.vsync, pace.media())? {
+        .Free => (pace.media(), 0i64, 0u32)
+        .Near { error_ps } => (pace.media(), error_ps, 0u32)
+        .Far { reading } => (reading, 0i64, RESYNC)
+    }
+    if !within(pts_ns - line.ns, DAY_NS) { fail .Argument }
+    let rate = clock.rate_permille.to_i64()
+    let due_ps = real_for(Moment.from_ns(pts_ns).since(line), rate)
+    let frame_ps = real_for(duration_ns * 1_000, rate)
+    let last_usual = pace.usual.to_i64()
+    let usual = if duration_ns == 0 { last_usual } else { usual_hold(last_usual, frame_ps, display.period_ps) }
+
+    // The first frame is shown however late it is, because nothing else is on the screen yet. Later
+    // ones keep the usual distance while that is close enough, so a jittering clock cannot make
+    // holds alternate.
+    let is_first = pace.phase == ANCHORED
+    let is_usual_close = duration_ns > 0 && within(due_ps - usual * display.period_ps, display.period_ps * 3 / 4)
+    let advance = if is_first {
+        std.num.max(nearest(due_ps, display.period_ps), 0)
+    } else if is_usual_close {
+        usual
+    } else {
+        nearest(due_ps, display.period_ps)
+    }
+    let followed = Pace { usual: std.num.min(usual, USUAL_MAX.to_i64()).to_u32(), ..pace }
+    if advance <= 0 && !is_first {
+        return Planned {
+            pace: followed.reach(pace.vsync, line, ROLLING)?,
+            slot: Slot { vsync: pace.vsync, media_ns: pts_ns, gap: 0, flags: resync | SKIP },
+        }
+    }
+    let gap = if is_first { std.num.max(usual, 1) } else { advance }
+    let vsync = pace.vsync + advance
+    let real_ps = advance * display.period_ps
+    let nominal_ps = media_in(real_ps, rate)
+    let reached = line.plus(nominal_ps + correction(error_ps, real_ps, nominal_ps))
+    Planned {
+        pace: followed.reach(vsync, reached, ROLLING)?,
+        slot: Slot { vsync, media_ns: pts_ns, gap: gap.to_u32(), flags: resync },
+    }
+}
+
+/// The monitor showed a picture `vsyncs` later than planned, or earlier when that is negative. The
+/// line moves with it, and the sound clock bends it back over the next slots.
+pub fn slip(pace: Pace, vsyncs: i64) -> Pace fails { Refused } {
+    if !pace.is_started() { fail .State }
+    if !within(vsyncs, SLIP_MAX) { fail .Argument }
+    pace.reach(pace.vsync + vsyncs, pace.media(), pace.phase)?
+}

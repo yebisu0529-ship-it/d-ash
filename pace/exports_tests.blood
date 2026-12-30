@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Studio Yebisu. Additional permission for NVIDIA's libraries: LICENSE-NVIDIA-EXCEPTION.txt
+namespace pace
+
+/// The exported symbols, called the way C calls them.
+priv extern service Dll {
+    fn cadence(refresh_mhz: u32, src_num: u32, src_den: u32, max_out_mhz: u32, smooth: u32, mut out: Cadence) -> i32 = "koma_pace_cadence";
+    fn start(mut state: Pace, cadence: Cadence, display: Display, clock: Clock, first_media_ns: i64, lead_vsyncs: u32) -> i32 = "koma_pace_start";
+    fn smooth(mut state: Pace, display: Display, clock: Clock, mut slot: Slot) -> i32 = "koma_pace_smooth";
+    fn film(mut state: Pace, display: Display, clock: Clock, pts_ns: i64, duration_ns: i64, mut slot: Slot) -> i32 = "koma_pace_film";
+    fn slip(mut state: Pace, vsyncs: i64) -> i32 = "koma_pace_slip";
+    fn locate(media_ns: i64, first_pts_ns: i64, second_pts_ns: i64, snap_permille: u32, mut out: Pick) -> i32 = "koma_pace_locate";
+    fn govern(mut state: Governor, now_ns: i64, fill_permille: u32, requested: u32, mut level: u32, mut hold_factor: u32) -> i32 = "koma_pace_govern";
+}
+
+/// Naming the exports here is also what links their symbols into the test program.
+test "a null pointer is an argument error" {
+    assert pace.c.cadence(360_000, 24, 1, 120_000, 1, .None) == -1
+    assert pace.c.start(.None, .None, .None, .None, 0, 0) == -1
+    assert pace.c.smooth(.None, .None, .None, .None) == -1
+    assert pace.c.film(.None, .None, .None, 0, 0, .None) == -1
+    assert pace.c.slip(.None, 1) == -1
+    assert pace.c.locate(0, 0, 1, 0, .None) == -1
+    assert pace.c.govern(.None, 0, 0, 0, .None, .None) == -1
+}
+
+priv struct Everything {
+    cadence: Cadence
+    smooth: Pace
+    film: Pace
+    slot: Slot
+    pick: Pick
+    governor: Governor
+    level: u32
+    hold_factor: u32
+}
+
+priv fn untouched() -> Everything {
+    let zeroed = Pace { vsync: 0, media_ns: 0, media_ps: 0, hold: 0, phase: 0, usual: 0 }
+    Everything {
+        cadence: Cadence { smooth: 7, hold: 7, out_mhz: 7, reserved: 7 },
+        smooth: zeroed,
+        film: zeroed,
+        slot: Slot { vsync: 7, media_ns: 7, gap: 7, flags: 7 },
+        pick: Pick { kind: 7, step: 7.0 },
+        governor: shift_for(0).governor,
+        level: 7,
+        hold_factor: 7,
+    }
+}
+
+/// One slot of everything, `rounds` times. Any heap allocation inside ends the test.
+@budget(max_heap_allocs: 0)
+priv fn play_all(mut e: Everything, rounds: i64) -> i32 needs { Dll } {
+    let sum: i32 = 0
+    for i in 0..rounds {
+        let clock = sound(i * 40 * MS, NOW + i * 40 * MS)
+        let screen = Display { index: SCREEN.index + i * 4, qpc_ns: NOW + i * 40 * MS, period_ps: SCREEN.period_ps }
+        sum += Dll.cadence(360_000, 24, 1, 120_000, 1, mut e.cadence)
+        if i % 100 == 0 {
+            sum += Dll.start(mut e.smooth, TWO_VSYNCS, screen, clock, i * 40 * MS + 100 * MS, 2)
+            sum += Dll.start(mut e.film, PER_FRAME, screen, clock, i * 40 * MS + 100 * MS, 2)
+        }
+        sum += Dll.smooth(mut e.smooth, screen, clock, mut e.slot)
+        sum += Dll.film(mut e.film, screen, clock, i * 40 * MS + 100 * MS, 40 * MS, mut e.slot)
+        sum += Dll.slip(mut e.film, i % 3 - 1)
+        sum += Dll.locate(i, 0, rounds, 20, mut e.pick)
+        sum += Dll.govern(mut e.governor, i * SEC, (i % 1_000).to_u32(), 3, mut e.level, mut e.hold_factor)
+    }
+    sum
+}
+
+test "the exported functions allocate nothing" {
+    provide { Dll } {
+        let e = untouched()
+        let before = std.perf.heap_allocs()
+        let sum = play_all(mut e, 1_000)
+        assert std.perf.heap_allocs() == before
+        assert sum == 0
+        assert e.cadence.hold == 3 && e.slot.gap == 4 && e.pick.kind == PICK_SECOND && e.hold_factor == 1
+        let _grown = [e.level, e.level].to_vec()
+        assert std.perf.heap_allocs() > before
+    }
+}
+
+test "a refused call returns a negative code and leaves every output as it was" {
+    provide { Dll } {
+        let e = untouched()
+        let clock = sound(0, NOW)
+        let stopped = Clock { rate_permille: 0, ..clock }
+        let bent = Display { period_ps: 1, ..SCREEN }
+
+        assert Dll.cadence(360_000, 0, 1, 120_000, 1, mut e.cadence) == -1
+        assert e.cadence == untouched().cadence
+
+        assert Dll.start(mut e.smooth, TWO_VSYNCS, bent, clock, 0, 0) == -1
+        assert Dll.smooth(mut e.smooth, SCREEN, clock, mut e.slot) == -2
+        assert Dll.film(mut e.film, SCREEN, clock, 0, 0, mut e.slot) == -2
+        assert Dll.slip(mut e.film, 1) == -2
+        assert e.smooth == untouched().smooth && e.film == untouched().film
+
+        assert Dll.start(mut e.smooth, TWO_VSYNCS, SCREEN, clock, 100 * MS, 0) == 0
+        let begun = e.smooth
+        assert Dll.smooth(mut e.smooth, SCREEN, stopped, mut e.slot) == -1
+        assert Dll.film(mut e.smooth, SCREEN, clock, 0, -1, mut e.slot) == -1
+        assert Dll.slip(mut e.smooth, -1_000_000_001) == -1
+        assert e.smooth == begun && e.slot == untouched().slot
+
+        assert Dll.locate(0, 1, 1, 0, mut e.pick) == -1
+        assert e.pick == untouched().pick
+
+        assert Dll.govern(mut e.governor, 0, 0, 4, mut e.level, mut e.hold_factor) == -1
+        assert e.governor == untouched().governor && e.level == 7 && e.hold_factor == 7
+        let broken = Governor { queue: 9, ..e.governor }
+        let kept = broken
+        assert Dll.govern(mut broken, 0, 0, 3, mut e.level, mut e.hold_factor) == -2
+        assert broken == kept && e.level == 7 && e.hold_factor == 7
+    }
+}
