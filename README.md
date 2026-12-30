@@ -139,4 +139,4 @@ python tools/check_shell.py               本物の中核で操作の流れを�
 使っている部品: FFmpeg（LGPL）、libass（ISC）、FreeType、FriBidi（LGPL）、HarfBuzz（MIT）、Rustの `windows`（MIT / Apache-2.0）ほか。
 すべての許諾は配布物の `LICENSES` フォルダーに、プログラムと部品のソースは各リリースの `…-sources.zip` にあります。
 
-DLSS 5、RTX Video Super Resolution、フレーム生成はNVIDIAの技術です。NVIDIAはこのソフトを後援も推奨もしていません。NVIDIA、GeForce、RTX、DLSSはNVIDIA Corporationの商標です。DLSS 5、超解像、フレーム生成のライブラリは、このリポジトリにも配布物にも入っていません。それらを呼び出すためのNGX SDKの小さな部品だけが、NVIDIAの許諾のもとで `koma_core.dll` に組み込まれています。
+DLSS 5、RTX Video Super Resolution、フレーム生成はNVIDIAの技術です。NVIDIAはこのソフトを後援も推奨もしていません。NVIDIA、GeForce、RTX、DLSSはNVIDIA Corporationの商標です。DLSS 5、超解像、フレーム生成のライブラリは、このリポジトリにも配布物にも入っていません。それらを呼び出すためのNGX SDKの小さな部品だけが、NVIDIAの許諾のもとで `koma_core.dll` と `koma_export.exe` に組み込まれています。

@@ -5,7 +5,8 @@
   python tools/release.py            the package for viewers, <name>-<version>-win64.zip, with everything in it checked
   python tools/release.py --sources  and everything it is made of, <name>-<version>-sources.zip: the repository with the sources
                                      of the libraries where its scripts look for them
-  python tools/release.py --code     and the repository as others get it: one commit, without the history
+  python tools/release.py --code "What has changed"
+                                     instead of all that: the next commit of the public repository, on top of what is there now
 
 Nothing here publishes anything.
 """
@@ -319,8 +320,8 @@ def sources():
     pack(folder, OUT / f'{folder.name}.zip', zipfile.ZIP_STORED)
 
 
-def code():
-    """What is committed now, as a repository without a past."""
+def code(changed):
+    """What is committed now, as the next commit of the public repository. Its history has only what was published."""
     folder = OUT / 'code'
     committed(folder)
     who, mail = output('git', 'log', '-1', '--format=%an%n%ae').splitlines()
@@ -328,8 +329,12 @@ def code():
         sys.exit(f'{mail} is not the address that GitHub gives out instead of the real one')
     git = lambda *a: output('git', '-c', f'user.name={who}', '-c', f'user.email={mail}', '-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', *a, cwd=folder)
     git('init', '-q', '-b', 'main')
+    git('remote', 'add', 'origin', f'{home()}.git')
+    git('fetch', '-q', 'origin', 'main')
+    git('reset', '-q', '--soft', 'origin/main')
     git('add', '-A')
-    git('commit', '-q', '-m', f'{NAME} {VERSION}\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>')
+    git('commit', '-q', '-m', f'{changed}\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>')
+    print(git('show', '--stat', '--format=', 'HEAD').rstrip())
     print(f'{folder}: {git("log", "-1", "--format=%h %an <%ae> %s").strip()}, {len(git("ls-files").splitlines())} files')
     if wrong := tells_about_this_pc(folder):
         sys.exit('NOT fit for publishing:\n  ' + '\n  '.join(wrong))
@@ -338,15 +343,15 @@ def code():
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('--sources', action='store_true')
-    a.add_argument('--code', action='store_true')
+    a.add_argument('--code', metavar='CHANGED')
     args = a.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     OUT.mkdir(parents=True, exist_ok=True)
+    if args.code:
+        return code(args.code)
     package()
     if args.sources:
         sources()
-    if args.code:
-        code()
 
 
 if __name__ == '__main__':

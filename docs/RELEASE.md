@@ -21,6 +21,9 @@ the licence.
 Both archives belong to every release on GitHub, together with the FFmpeg archive that `tools/fetch.py` names: that is where
 others get it from. `tools/ffmpeg/README.md` says how it is made.
 
+The public repository gets one commit for each update. `python tools/release.py --code "What has changed"` makes it from what is
+committed here, on top of what is public, in `build/release/code/`. `git push origin main` in that folder sends it.
+
 ## What has to stay as it is
 
 - The program does not contain NVIDIA's libraries. It fetches them from NVIDIA when the viewer has agreed to the terms, checks
