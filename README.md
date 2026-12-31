@@ -8,6 +8,11 @@ NVIDIAのDLSS 5、超解像、フレーム生成を、動画を再生しなが�
 
 > D-ash is a video player for Windows that applies NVIDIA DLSS 5, RTX Video Super Resolution and frame generation while it plays. The interface is in Japanese. The code, the icon and the texts were all made with AI (Claude).
 
+https://github.com/user-attachments/assets/c89817b4-49dd-4e46-9b73-f738ac659516
+
+34秒の比較動画です。そのままの映像と、超解像、フレーム生成、DLSS 5をかけた映像を見比べられます。後半は、D-ashで再生しながら切り替えているところです。
+元の映像は自分の短編「京都 ― からくりの都」で、これもAIを使って作りました。
+
 ![D-ashで動画を再生しているところ。画面の下に、補間、超解像、DLSS 5、比較の切り替えが並ぶ](docs/images/player.jpg)
 
 **[ダウンロード](https://github.com/yebisu0529-ship-it/d-ash/releases/latest)** ・ [はじめ方](#はじめ方) ・ [できること](#できること) ・ [キー](#よく使うキー) ・ [困ったとき](#困ったとき) ・ [ソースから作る](#ソースから作る)
